@@ -648,7 +648,16 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     // the kv_rows variant exists for one query per sequence without softcap
     GGML_ASSERT(!dst->src[5] || (Q->ne[1] == 1 && logit_softcap == 0.0f));
 
-    if (Q->ne[1] == 1) {
+    // [PATCH MI50 gfx906] Q->ne[1] 2..4 con maschera sparsa QSA: usa cols_per_block=1 (una query per blocco)
+    // cosi' ogni query legge la propria lista compatta; evita il kernel a 2 colonne che non supporta use_sparse.
+    bool sparse_multi_q = false;
+#if defined(GGML_USE_HIP)
+    if (Q->ne[1] > 1 && Q->ne[1] <= 4 && !dst->src[5] && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst, D, D)) {
+        sparse_multi_q = true;
+    }
+#endif
+    if (Q->ne[1] == 1 || sparse_multi_q) {
         constexpr int cols_per_block = 1;
         if (logit_softcap == 0.0f) {
             constexpr bool use_logit_softcap = false;

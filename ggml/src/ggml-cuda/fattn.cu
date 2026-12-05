@@ -1062,7 +1062,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return v == nullptr || atoi(v) != 0;
     }();
     if (opt_vec_sparse && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0])) {
-        if (Q->ne[1] == 1 && (ggml_is_quantized(K->type) || ggml_is_quantized(V->type)) &&
+        // [PATCH MI50 gfx906] Verify MTP (Q->ne[1] = 2..4): il kernel VEC sparse con cols_per_block=1 lancia
+        // una query per blocco (ntiles_x = Q->ne[1]) con lista compatta propria, quindi resta esatto e legge solo
+        // le ~2051 celle QSA attive in q8_0 invece di ripiegare sul tile kernel con conversione F16 di 125k celle.
+        const bool vec_sparse_nq = Q->ne[1] >= 1 && Q->ne[1] <= 4 && dst->op_params != nullptr;
+        if (vec_sparse_nq && (ggml_is_quantized(K->type) || ggml_is_quantized(V->type)) &&
                 can_use_vector_kernel && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr) {
             return BEST_FATTN_KERNEL_VEC;
         }

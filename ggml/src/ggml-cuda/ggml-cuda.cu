@@ -3507,7 +3507,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
-            const bool prof = ggml_mi50_profile_ops_enabled() && !use_cuda_graph && cgraph->n_nodes > 200;
+            const int prof_ne1 = (cgraph->n_nodes > 0 && cgraph->nodes[0]) ? (int) cgraph->nodes[0]->ne[1] : 0;
+            const bool prof = ggml_mi50_profile_ops_enabled() && !use_cuda_graph && cgraph->n_nodes > 200 && prof_ne1 <= 8;
             struct prof_rec { std::string name; cudaEvent_t ev0; cudaEvent_t ev1; };
             std::vector<prof_rec> prof_recs;
             if (prof) {
@@ -3643,10 +3644,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 std::vector<std::pair<double, std::pair<std::string, int>>> sorted;
                 for (auto & kv : agg) sorted.push_back({kv.second.second, {kv.first, kv.second.first}});
                 std::sort(sorted.rbegin(), sorted.rend());
-                static int prof_call = 0;
-                if (++prof_call <= 6 || (prof_call % 5 == 0)) {
-                    GGML_LOG_INFO("[MI50_PROF #%d n_nodes=%d total=%.2f ms]\n", prof_call, cgraph->n_nodes, tot_ms);
-                    fprintf(stderr, "[MI50_PROF #%d n_nodes=%d total=%.2f ms]\n", prof_call, cgraph->n_nodes, tot_ms);
+                static std::map<std::pair<int, int>, int> prof_seen;
+                const auto sig = std::make_pair(cgraph->n_nodes, prof_ne1);
+                const int cnt = ++prof_seen[sig];
+                if (cnt <= 3 || (cnt % 20 == 0)) {
+                    GGML_LOG_INFO("[MI50_PROF sig=(nodes=%d,ne1=%d) #%d total=%.2f ms]\n", cgraph->n_nodes, prof_ne1, cnt, tot_ms);
+                    fprintf(stderr, "[MI50_PROF sig=(nodes=%d,ne1=%d) #%d total=%.2f ms]\n", cgraph->n_nodes, prof_ne1, cnt, tot_ms);
                     for (size_t k = 0; k < std::min<size_t>(16, sorted.size()); ++k) {
                         fprintf(stderr, "  %-24s count=%4d  ms=%7.3f  (%.1f%%)\n",
                             sorted[k].second.first.c_str(), sorted[k].second.second,
