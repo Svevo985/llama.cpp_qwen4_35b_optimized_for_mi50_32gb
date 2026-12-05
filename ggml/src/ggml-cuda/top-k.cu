@@ -367,6 +367,299 @@ static __global__ void top_k_radix_single_block(
     }
 }
 
+// Ottimizzazione D1 (MI50, 100% bit-exact): multi-CU coarse 11-bit histogram + filter + exact 21-bit refine
+// con tie-breaker deterministico per colonna minima (6-bit radix su col <= 65535) sui pareggi esatti (es. 0.0f ReLU).
+// Attivo esclusivamente per QSA di contesto lungo (ncols >= 4096, k >= 64) per non toccare il routing MoE (ncols=256, k=8).
+// Usa array __device__ statici zero-initialized (2.03 MB totali): zero cudaMalloc/cudaMemset -> 100% compatibile con HIP Graph Capture/Replay!
+static constexpr int D1_C_BITS   = 11;
+static constexpr int D1_C_BINS   = 1 << D1_C_BITS; // 2048
+static constexpr int D1_C_SHIFT  = 32 - D1_C_BITS; // 21
+static constexpr int D1_MAX_ROWS = 4;
+static constexpr int D1_MAX_CAND = 65536;
+
+static __device__ int   d_d1_hist[D1_MAX_ROWS * D1_C_BINS];
+static __device__ int   d_d1_meta[D1_MAX_ROWS * 8];
+static __device__ float d_d1_cv[D1_MAX_ROWS * D1_MAX_CAND];
+static __device__ int   d_d1_ci[D1_MAX_ROWS * D1_MAX_CAND];
+
+static __global__ void top_k_d1_k1_hist11(
+        const float * __restrict__ src,
+        const int ncols,
+        const int blocks_per_row) {
+    const int row = blockIdx.x / blocks_per_row;
+    const int b   = blockIdx.x % blocks_per_row;
+    const int tid = threadIdx.x;
+
+    const int col_start = (int) (((int64_t) b * ncols) / blocks_per_row);
+    const int col_end   = (int) (((int64_t) (b + 1) * ncols) / blocks_per_row);
+    const float * row_src  = src       + (size_t) row * ncols;
+    int         * row_hist = d_d1_hist + (size_t) row * D1_C_BINS;
+
+    __shared__ int s_hist[D1_C_BINS];
+    for (int i = tid; i < D1_C_BINS; i += blockDim.x) {
+        s_hist[i] = 0;
+    }
+    __syncthreads();
+
+    for (int col = col_start + tid; col < col_end; col += blockDim.x) {
+        atomicAdd(&s_hist[top_k_float_to_ordered(row_src[col]) >> D1_C_SHIFT], 1);
+    }
+    __syncthreads();
+
+    for (int i = tid; i < D1_C_BINS; i += blockDim.x) {
+        const int c = s_hist[i];
+        if (c > 0) {
+            atomicAdd(&row_hist[i], c);
+        }
+    }
+}
+
+static __global__ void top_k_d1_k2_find_t11(const int k) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    int * row_hist = d_d1_hist + (size_t) row * D1_C_BINS;
+    int * meta     = d_d1_meta + (size_t) row * 8;
+
+    __shared__ int s_hist[D1_C_BINS];
+    for (int i = tid; i < D1_C_BINS; i += blockDim.x) {
+        s_hist[i]   = row_hist[i];
+        row_hist[i] = 0; // self-reset per invocazioni successive e HIP Graph Replay
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int rank = k;
+        int bin  = D1_C_BINS - 1;
+        while (bin > 0 && s_hist[bin] < rank) {
+            rank -= s_hist[bin--];
+        }
+        meta[0] = bin;          // t11
+        meta[1] = k - rank;     // gt_tot (strettamente > t11)
+        meta[2] = rank;         // eq_need (da selezionare nel bin == t11)
+        meta[3] = s_hist[bin];  // eq_tot (totale elementi nel bin == t11)
+        meta[4] = 0;            // atomic gt_pos
+        meta[5] = 0;            // atomic cand_pos
+    }
+}
+
+static __global__ void top_k_d1_k3_filter(
+        const float * __restrict__ src,
+        int * __restrict__ dst,
+        const int ncols,
+        const int k,
+        const int blocks_per_row) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int row  = blockIdx.x / blocks_per_row;
+    const int b    = blockIdx.x % blocks_per_row;
+    const int tid  = threadIdx.x;
+    const int lane = tid % warp_size;
+
+    int * meta = d_d1_meta + (size_t) row * 8;
+    const uint32_t t11       = (uint32_t) meta[0];
+    const int      gt_tot    = meta[1];
+    const int      eq_need   = meta[2];
+    const int      eq_tot    = meta[3];
+    const bool     direct_eq = (eq_tot == eq_need);
+
+    const int col_start = (int) (((int64_t) b * ncols) / blocks_per_row);
+    const int col_end   = (int) (((int64_t) (b + 1) * ncols) / blocks_per_row);
+    const float * row_src = src     + (size_t) row * ncols;
+    int         * row_dst = dst     + (size_t) row * k;
+    float       * row_cv  = d_d1_cv + (size_t) row * D1_MAX_CAND;
+    int         * row_ci  = d_d1_ci + (size_t) row * D1_MAX_CAND;
+
+    const ggml_cuda_thread_mask_t lt_mask = ((ggml_cuda_thread_mask_t) 1 << lane) - 1;
+    for (int tile = col_start; tile < col_end; tile += blockDim.x) {
+        const int      col   = tile + tid;
+        const bool     valid = col < col_end;
+        const float    val   = valid ? row_src[col] : 0.0f;
+        const uint32_t bin   = valid ? (top_k_float_to_ordered(val) >> D1_C_SHIFT) : 0;
+        const bool     is_gt = valid && (bin > t11);
+        const bool     is_eq = valid && (bin == t11);
+
+        const ggml_cuda_thread_mask_t gb = ggml_cuda_ballot(is_gt);
+        const int w_gt = ggml_cuda_popc(gb);
+        if (w_gt > 0) {
+            int base = 0;
+            if (lane == 0) {
+                base = atomicAdd(&meta[4], w_gt);
+            }
+            base = ggml_cuda_shfl(base, 0, warp_size);
+            if (is_gt) {
+                row_dst[base + ggml_cuda_popc(gb & lt_mask)] = col;
+            }
+        }
+
+        const ggml_cuda_thread_mask_t eb = ggml_cuda_ballot(is_eq);
+        const int w_eq = ggml_cuda_popc(eb);
+        if (w_eq > 0) {
+            int base = 0;
+            if (lane == 0) {
+                base = atomicAdd(&meta[5], w_eq);
+            }
+            base = ggml_cuda_shfl(base, 0, warp_size);
+            if (is_eq) {
+                const int pos = base + ggml_cuda_popc(eb & lt_mask);
+                if (direct_eq) {
+                    if (gt_tot + pos < k) {
+                        row_dst[gt_tot + pos] = col;
+                    }
+                } else if (pos < D1_MAX_CAND) {
+                    row_cv[pos] = val;
+                    row_ci[pos] = col;
+                }
+            }
+        }
+    }
+}
+
+static __global__ void top_k_d1_k4_refine21_exact(
+        int * __restrict__ dst,
+        const int k) {
+    constexpr int BLOCK_SIZE = 512;
+    constexpr int RBITS      = 7;
+    constexpr int NBINS      = 1 << RBITS; // 128
+    constexpr int warp_size  = ggml_cuda_get_physical_warp_size();
+
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid % warp_size;
+
+    const int * meta = d_d1_meta + (size_t) row * 8;
+    const uint32_t t11     = (uint32_t) meta[0];
+    const int      gt_tot  = meta[1];
+    const int      eq_need = meta[2];
+    const int      eq_tot  = meta[3];
+    if (eq_need <= 0 || eq_tot == eq_need) {
+        return;
+    }
+
+    const int n_cand = min(eq_tot, D1_MAX_CAND);
+    const float * row_cv  = d_d1_cv + (size_t) row * D1_MAX_CAND;
+    const int   * row_ci  = d_d1_ci + (size_t) row * D1_MAX_CAND;
+    int         * out_dst = dst     + (size_t) row * k + gt_tot;
+
+    __shared__ int               s_hist[NBINS];
+    __shared__ top_k_radix_state s_state;
+    __shared__ int               s_out_pos;
+    __shared__ int               s_eq_rem;
+    __shared__ int               s_col_thresh;
+
+    if (tid == 0) {
+        s_state      = { t11 << D1_C_SHIFT, (~0u) << D1_C_SHIFT, eq_need, 0 };
+        s_out_pos    = 0;
+        s_eq_rem     = 0;
+        s_col_thresh = 0x7fffffff;
+    }
+    __syncthreads();
+
+    // 3 passate da 7 bit sui 21 bit residui (128 bin)
+    for (int shift = 14; shift >= 0; shift -= RBITS) {
+        if (tid < NBINS) {
+            s_hist[tid] = 0;
+        }
+        __syncthreads();
+
+        const uint32_t prefix      = s_state.prefix;
+        const uint32_t prefix_mask = s_state.prefix_mask;
+        for (int i = tid; i < n_cand; i += BLOCK_SIZE) {
+            const uint32_t key = top_k_float_to_ordered(row_cv[i]);
+            if ((key & prefix_mask) == prefix) {
+                atomicAdd(&s_hist[(key >> shift) & (NBINS - 1)], 1);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            top_k_radix_state st = s_state;
+            int bin = NBINS - 1;
+            while (bin > 0 && s_hist[bin] < st.rank) {
+                st.rank -= s_hist[bin--];
+            }
+            st.prefix      |= (uint32_t) bin << shift;
+            st.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+            s_state = st;
+            if (shift == 0) {
+                s_eq_rem = st.rank;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t threshold = s_state.prefix;
+    const int      eq_rem    = s_eq_rem;
+
+    // Tie-breaker esatto e deterministico per colonna minima (3 passate da 6 bit = 18 bit, copre col <= 262143)
+    if (eq_rem > 0) {
+        if (tid == 0) {
+            s_state = { 0, 0, eq_rem, 0 };
+        }
+        __syncthreads();
+
+        for (int cshift = 12; cshift >= 0; cshift -= 6) {
+            if (tid < 64) {
+                s_hist[tid] = 0;
+            }
+            __syncthreads();
+
+            const uint32_t cpref = s_state.prefix;
+            const uint32_t cmask = s_state.prefix_mask;
+            for (int i = tid; i < n_cand; i += BLOCK_SIZE) {
+                if (top_k_float_to_ordered(row_cv[i]) == threshold) {
+                    const uint32_t c = (uint32_t) row_ci[i];
+                    if ((c & cmask) == cpref) {
+                        atomicAdd(&s_hist[(c >> cshift) & 63], 1);
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                top_k_radix_state st = s_state;
+                int bin = 0;
+                while (bin < 63 && s_hist[bin] < st.rank) {
+                    st.rank -= s_hist[bin++];
+                }
+                st.prefix      |= (uint32_t) bin << cshift;
+                st.prefix_mask |= 63u << cshift;
+                s_state = st;
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            s_col_thresh = (int) s_state.prefix;
+        }
+        __syncthreads();
+    }
+
+    const int col_thresh = s_col_thresh;
+    const ggml_cuda_thread_mask_t lt_mask = ((ggml_cuda_thread_mask_t) 1 << lane) - 1;
+    for (int tile = 0; tile < n_cand; tile += BLOCK_SIZE) {
+        const int i = tile + tid;
+        bool take = false;
+        if (i < n_cand) {
+            const uint32_t key = top_k_float_to_ordered(row_cv[i]);
+            take = (key > threshold) || (key == threshold && eq_rem > 0 && row_ci[i] <= col_thresh);
+        }
+        const ggml_cuda_thread_mask_t tb = ggml_cuda_ballot(take);
+        const int w_tk = ggml_cuda_popc(tb);
+        if (w_tk > 0) {
+            int base = 0;
+            if (lane == 0) {
+                base = atomicAdd(&s_out_pos, w_tk);
+            }
+            base = ggml_cuda_shfl(base, 0, warp_size);
+            if (take) {
+                const int pos = base + ggml_cuda_popc(tb & lt_mask);
+                if (pos < eq_need) {
+                    out_dst[pos] = row_ci[i];
+                }
+            }
+        }
+    }
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
@@ -477,6 +770,21 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // Su HIP/MI50 senza CUB, per pochi token (nrows <= 16) e score residenti in L2 (ncols <= 65536),
     // usa il kernel single-block per evitare 10 lanci separati per layer QSA.
     if (nrows > 0 && nrows <= 16 && k > 0 && k <= ncols && ncols <= 65536) {
+        static const bool opt_topk_multi_cu = []() {
+            const char * v = std::getenv("GGML_MI50_OPT_TOPK_MULTI_CU");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        // Attiva D1 solo su vettori QSA lunghi (ncols >= 4096, k >= 64) lasciando intatto il routing MoE (ncols=256, k=8)
+        if (opt_topk_multi_cu && nrows <= D1_MAX_ROWS && ncols >= 4096 && k >= 64 && k < ncols && k <= 4096) {
+            const int blocks_per_row = (nrows <= 3) ? 20 : 15;
+            top_k_d1_k1_hist11<<<(int) nrows * blocks_per_row, 256, 0, stream>>>(
+                src0_d, (int) ncols, blocks_per_row);
+            top_k_d1_k2_find_t11<<<(int) nrows, 256, 0, stream>>>((int) k);
+            top_k_d1_k3_filter<<<(int) nrows * blocks_per_row, 256, 0, stream>>>(
+                src0_d, dst_d, (int) ncols, (int) k, blocks_per_row);
+            top_k_d1_k4_refine21_exact<<<(int) nrows, 512, 0, stream>>>(dst_d, (int) k);
+            return;
+        }
         constexpr int BLOCK_SIZE = 512;
         constexpr int RADIX_BITS = 8;
         top_k_radix_single_block<BLOCK_SIZE, RADIX_BITS><<<(int) nrows, BLOCK_SIZE, 0, stream>>>(
