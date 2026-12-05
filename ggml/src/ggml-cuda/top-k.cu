@@ -248,6 +248,125 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+// Kernel radix top-k a singolo blocco per riga su GPU senza CUB (es. MI50 gfx906):
+// per nrows <= 16 e ncols <= 65536 (score QSA da 31250 pool = 125 KB, residenti nella L2 da 4 MB),
+// fonde init + 4 passate histogram/select + gather deterministico in 1 solo lancio anziche' 10 kernel,
+// azzerando l'overhead di lancio (~80 us/layer) e le allocazioni temporanee dal pool.
+template<int BLOCK_SIZE, int RADIX_BITS>
+static __global__ void top_k_radix_single_block(
+        const float * __restrict__ src,
+        int * __restrict__ dst,
+        int ncols,
+        int k) {
+    constexpr int NBINS     = 1 << RADIX_BITS;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = BLOCK_SIZE / warp_size;
+
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+
+    const float * row_src = src + (size_t) row * ncols;
+    int         * row_dst = dst + (size_t) row * k;
+
+    __shared__ int                 s_hist[NBINS];
+    __shared__ int                 s_warp_eq[nwarps];
+    __shared__ top_k_radix_state   s_state;
+    __shared__ int                 s_gt_pos;
+    __shared__ int                 s_eq_base;
+
+    if (tid == 0) {
+        s_state = {0, 0, k, 0};
+        s_gt_pos = 0;
+    }
+    __syncthreads();
+
+    for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+        if (tid < NBINS) {
+            s_hist[tid] = 0;
+        }
+        __syncthreads();
+
+        const uint32_t prefix      = s_state.prefix;
+        const uint32_t prefix_mask = s_state.prefix_mask;
+        for (int col = tid; col < ncols; col += BLOCK_SIZE) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            if ((key & prefix_mask) == prefix) {
+                atomicAdd(&s_hist[(key >> shift) & (NBINS - 1)], 1);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            top_k_radix_state st = s_state;
+            int bin = NBINS - 1;
+            while (bin > 0 && s_hist[bin] < st.rank) {
+                st.rank -= s_hist[bin--];
+            }
+            st.prefix      |= (uint32_t) bin << shift;
+            st.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+            s_state = st;
+            if (shift == 0) {
+                s_eq_base = k - st.rank;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t threshold = s_state.prefix;
+    const ggml_cuda_thread_mask_t lt_mask = ((ggml_cuda_thread_mask_t) 1 << lane) - 1;
+
+    // Raccolta in ordine deterministico sui pareggi (colonne piu' basse vincono)
+    for (int tile = 0; tile < ncols; tile += BLOCK_SIZE) {
+        const int      col   = tile + tid;
+        const uint32_t key   = (col < ncols) ? top_k_float_to_ordered(row_src[col]) : 0;
+        const bool     is_gt = (col < ncols) && (key > threshold);
+        const bool     is_eq = (col < ncols) && (key == threshold);
+
+        const ggml_cuda_thread_mask_t gt_ballot = ggml_cuda_ballot(is_gt);
+        const int warp_gt = ggml_cuda_popc(gt_ballot);
+        int warp_gt_base = 0;
+        if (lane == 0 && warp_gt > 0) {
+            warp_gt_base = atomicAdd(&s_gt_pos, warp_gt);
+        }
+        warp_gt_base = ggml_cuda_shfl(warp_gt_base, 0, warp_size);
+        if (is_gt) {
+            const int pos = warp_gt_base + ggml_cuda_popc(gt_ballot & lt_mask);
+            row_dst[pos] = col;
+        }
+
+        if (s_eq_base < k) {
+            const ggml_cuda_thread_mask_t eq_ballot = ggml_cuda_ballot(is_eq);
+            const int warp_eq = ggml_cuda_popc(eq_ballot);
+            if (lane == 0) {
+                s_warp_eq[warp] = warp_eq;
+            }
+            __syncthreads();
+
+            int eq_off = s_eq_base;
+            for (int w = 0; w < warp; ++w) {
+                eq_off += s_warp_eq[w];
+            }
+            if (is_eq) {
+                const int pos = eq_off + ggml_cuda_popc(eq_ballot & lt_mask);
+                if (pos < k) {
+                    row_dst[pos] = col;
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int tot = 0;
+                for (int w = 0; w < nwarps; ++w) {
+                    tot += s_warp_eq[w];
+                }
+                s_eq_base += tot;
+            }
+            __syncthreads();
+        }
+    }
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
@@ -353,6 +472,18 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             return;
         }
     }
+
+#if !defined(CUB_TOP_K_AVAILABLE) && !defined(GGML_CUDA_USE_CUB)
+    // Su HIP/MI50 senza CUB, per pochi token (nrows <= 16) e score residenti in L2 (ncols <= 65536),
+    // usa il kernel single-block per evitare 10 lanci separati per layer QSA.
+    if (nrows > 0 && nrows <= 16 && k > 0 && k <= ncols && ncols <= 65536) {
+        constexpr int BLOCK_SIZE = 512;
+        constexpr int RADIX_BITS = 8;
+        top_k_radix_single_block<BLOCK_SIZE, RADIX_BITS><<<(int) nrows, BLOCK_SIZE, 0, stream>>>(
+            src0_d, dst_d, (int) ncols, (int) k);
+        return;
+    }
+#endif
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);

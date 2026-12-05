@@ -328,6 +328,144 @@ static __global__ void lightning_indexer_kernel_vec(
     }
 }
 
+// Kernel multi-token dedicato a n_embd == 128, n_head == 4 e n_batch in [1..4] (decode + verify MTP):
+// 1) carica tutte le 4 teste e tutti gli N_Q token in LDS in una sola fase con una sola barriera __syncthreads()
+//    (eliminando le 8 barriere del loop i_head_0 di lightning_indexer_kernel_vec);
+// 2) legge ogni vettore K da HBM UNA sola volta per tutti gli N_Q token anziche' ripetere grid.y = n_batch volte,
+//    dimezzando o riducendo fino a 4x il traffico HBM su 160 MB di kpool durante il verify MTP.
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int N_Q, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+static __global__ void lightning_indexer_kernel_vec_nq(
+        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        int64_t n_stream, int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb2, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk1, size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw2, size_t nbw3,
+        size_t nbm1, size_t nbm2, size_t nbm3,
+        int64_t nem3
+    ) {
+    GGML_UNUSED(n_batch);
+    GGML_UNUSED(nb2);
+    GGML_UNUSED(nbk1);
+    GGML_UNUSED(nbw2);
+    GGML_UNUSED(nbm2);
+
+    constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
+    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
+
+    const int i_stream = blockIdx.z;
+    const int i_warp   = threadIdx.y;
+    const int i_lane   = threadIdx.x;
+    const int tid      = i_warp * WARP_SIZE + i_lane;
+
+    const int start_kv_block = blockIdx.x * K_VECS_PER_BLOCK;
+    const int start_kv = start_kv_block + i_warp * K_VECS_PER_WARP;
+
+    __shared__ float  w_shared[N_Q][N_HEAD];
+    __shared__ float4 q_shared_f[N_Q][N_HEAD][N_EMBD / 4];
+
+    if (tid < N_Q * N_HEAD) {
+        const int iq = tid / N_HEAD;
+        const int ih = tid % N_HEAD;
+        const float * w_base = (const float *) ((const char *) W + iq * nbw1 + i_stream * nbw3);
+        w_shared[iq][ih] = w_base[ih];
+    }
+
+    constexpr int n_q_total = N_Q * N_HEAD * (N_EMBD / 4);
+    for (int idx = tid; idx < n_q_total; idx += THREADS_PER_BLOCK) {
+        const int iq     = idx / (N_HEAD * (N_EMBD / 4));
+        const int rem    = idx % (N_HEAD * (N_EMBD / 4));
+        const int i_head = rem / (N_EMBD / 4);
+        const int i_embd = rem % (N_EMBD / 4);
+        const char * q_base = (const char *) Q + iq * nbq2 + i_stream * nbq3;
+        q_shared_f[iq][i_head][i_embd] = *(const float4 *) (q_base + i_head * nbq1 + i_embd * sizeof(float4));
+    }
+
+    // Carica e dequantizza i vettori K assegnati al warp una sola volta in registri
+    float4 k_reg_f[K_VECS_PER_WARP];
+    if constexpr (TYPE_K == GGML_TYPE_F32) {
+#pragma unroll
+        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+            const int i_kv = start_kv + k;
+            if (i_kv < n_kv) {
+                const float4 * k_base = (const float4 *) ((const char *) K + i_kv * nbk2 + i_stream * nbk3);
+                k_reg_f[k] = k_base[i_lane];
+            } else {
+                k_reg_f[k] = make_float4(0, 0, 0, 0);
+            }
+        }
+    } else {
+        constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+#pragma unroll
+        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+            const int i_kv = start_kv + k;
+            if (i_kv < n_kv) {
+                const void * k_base = (const void *) ((const char *) K + i_kv * nbk2 + i_stream * nbk3);
+                dequantize_k(k_base, &k_reg_f[k], i_lane * 4);
+            } else {
+                k_reg_f[k] = make_float4(0, 0, 0, 0);
+            }
+        }
+    }
+
+    __syncthreads();
+
+    float score_k[N_Q][K_VECS_PER_WARP] = {{ 0.0f }};
+
+#pragma unroll
+    for (int iq = 0; iq < N_Q; ++iq) {
+#pragma unroll
+        for (int ih = 0; ih < N_HEAD; ++ih) {
+            const float  w_val = w_shared[iq][ih];
+            const float4 q_vec = q_shared_f[iq][ih][i_lane];
+            float qk[K_VECS_PER_WARP] = { 0.0f };
+
+#pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                ggml_cuda_mad(qk[k], q_vec.x, k_reg_f[k].x);
+                ggml_cuda_mad(qk[k], q_vec.y, k_reg_f[k].y);
+                ggml_cuda_mad(qk[k], q_vec.z, k_reg_f[k].z);
+                ggml_cuda_mad(qk[k], q_vec.w, k_reg_f[k].w);
+            }
+
+#pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                float sum = warp_reduce_sum<WARP_SIZE, true>(qk[k]);
+                if (i_lane == 0) {
+                    sum = (sum > 0.0f) ? sum : 0.0f;
+                    score_k[iq][k] += sum * w_val;
+                }
+            }
+        }
+    }
+
+    __shared__ float dst_shared[N_Q][K_VECS_PER_BLOCK];
+
+    if (i_lane == 0) {
+#pragma unroll
+        for (int iq = 0; iq < N_Q; ++iq) {
+#pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                dst_shared[iq][i_warp * K_VECS_PER_WARP + k] = score_k[iq][k];
+            }
+        }
+    }
+
+    __syncthreads();
+
+    if (tid < K_VECS_PER_BLOCK) {
+        const int i_kv = start_kv_block + tid;
+        if (i_kv < n_kv) {
+#pragma unroll
+            for (int iq = 0; iq < N_Q; ++iq) {
+                const half * m_base   = (const half *) ((const char *) M + iq * nbm1 + (i_stream % nem3) * nbm3);
+                float      * dst_base = (float *) ((char *) dst + iq * nb1 + i_stream * nb3);
+                dst_base[i_kv] = dst_shared[iq][tid] + __half2float(m_base[i_kv]);
+            }
+        }
+    }
+}
+
 // one block scores a tile of K_VECS_PER_BLOCK keys against TOKENS_PER_BLOCK tokens: the keys are
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
@@ -677,6 +815,51 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_BF16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F32)
         GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 4 && n_batch >= 1 && n_batch <= 4) {
+        // Fast-path FP32 esatto per qwen4exp (D=128, H=4, n_batch=1..4): legge K una sola volta per tutte le query
+        constexpr int K_VECS_PER_WARP = 4;
+        constexpr int WARPS_PER_BLOCK = 8;
+        constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
+
+        dim3 block(32, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK;
+        dim3 grid(num_kv_blocks, 1, n_stream);
+
+        auto launch_nq = [&](auto nq_tag) {
+            constexpr int N_Q = decltype(nq_tag)::value;
+            auto dispatch_type = [&](auto type_tag) {
+                constexpr ggml_type TK = decltype(type_tag)::value;
+                lightning_indexer_kernel_vec_nq<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, N_Q, 128, 4, TK>
+                    <<<grid, block, 0, ctx.stream()>>>(
+                        q_d, k_d, w_d, m_d, dst_d,
+                        n_stream, n_batch, n_kv,
+                        nb1, nb2, nb3,
+                        nbq1, nbq2, nbq3,
+                        nbk1, nbk2, nbk3,
+                        nbw1, nbw2, nbw3,
+                        nbm1, nbm2, nbm3,
+                        nem3);
+            };
+            switch (k->type) {
+                case GGML_TYPE_F16:  dispatch_type(std::integral_constant<ggml_type, GGML_TYPE_F16>{});  break;
+                case GGML_TYPE_Q4_0: dispatch_type(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{}); break;
+                case GGML_TYPE_Q4_1: dispatch_type(std::integral_constant<ggml_type, GGML_TYPE_Q4_1>{}); break;
+                case GGML_TYPE_Q5_0: dispatch_type(std::integral_constant<ggml_type, GGML_TYPE_Q5_0>{}); break;
+                case GGML_TYPE_Q5_1: dispatch_type(std::integral_constant<ggml_type, GGML_TYPE_Q5_1>{}); break;
+                case GGML_TYPE_Q8_0: dispatch_type(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}); break;
+                case GGML_TYPE_BF16: dispatch_type(std::integral_constant<ggml_type, GGML_TYPE_BF16>{}); break;
+                case GGML_TYPE_F32:  dispatch_type(std::integral_constant<ggml_type, GGML_TYPE_F32>{});  break;
+                default: GGML_ABORT("fatal error");
+            }
+        };
+
+        switch (n_batch) {
+            case 1: launch_nq(std::integral_constant<int, 1>{}); break;
+            case 2: launch_nq(std::integral_constant<int, 2>{}); break;
+            case 3: launch_nq(std::integral_constant<int, 3>{}); break;
+            case 4: launch_nq(std::integral_constant<int, 4>{}); break;
+            default: GGML_ABORT("fatal error");
+        }
     } else if (n_embd == 128 && n_head == 4) {
         // a batch smaller than a token tile, use vector kernel
         constexpr int K_VECS_PER_WARP = 8;

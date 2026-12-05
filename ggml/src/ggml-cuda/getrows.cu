@@ -101,6 +101,72 @@ static __global__ void k_get_rows_float(
     }
 }
 
+// Fast-path dedicato a Q8_0 -> F32 (es. gather_pooled in qwen4exp con ne00=128, 31250 righe):
+// il kernel generico k_get_rows usa 256 thread con i00=2*tid lasciando inattivi 192/256 thread su ne00=128
+// e facendo store scalari. Qui 8 thread elaborano un blocco Q8_0 (32 elementi) scrivendo float4 coalescenti
+// ed elaborando piu' righe per blocco (8 righe/blocco per ne00=128) con 100% di thread attivi.
+static __global__ void k_get_rows_q8_0_f32(
+        const void * __restrict__ src0,
+        const int32_t * __restrict__ src1,
+        float * __restrict__ dst,
+        const int64_t ne00,
+        const int64_t ne10,
+        const int64_t ne11,
+        const uint3 ne12_fdv,
+        const size_t s1,
+        const size_t s2,
+        const size_t s3,
+        const size_t nb01,
+        const size_t nb02,
+        const size_t nb03,
+        const size_t s10,
+        const size_t s11,
+        const size_t s12,
+        const int rows_per_block,
+        const int threads_per_row) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int row_in_block = threadIdx.x / threads_per_row;
+    if (row_in_block >= rows_per_block) {
+        return;
+    }
+    const int64_t i10 = (int64_t) blockIdx.x * rows_per_block + row_in_block;
+    if (i10 >= ne10) {
+        return;
+    }
+
+    const int lane_in_row = threadIdx.x % threads_per_row;
+    const int ib          = lane_in_row >> 3; // blocco Q8_0 (32 elementi = 8 thread * 4 elementi)
+    const int t_in_blk    = lane_in_row & 7;
+
+    for (int64_t z = blockIdx.z; z < ne11 * (int64_t) ne12_fdv.z; z += gridDim.z) {
+        const uint2 dm  = fast_div_modulo((uint32_t) z, ne12_fdv);
+        const int   i11 = dm.x;
+        const int   i12 = dm.y;
+
+        const int64_t i01 = src1[i10 * s10 + i11 * s11 + i12 * s12];
+
+        const char * src0_row = (const char *) src0 + i01 * nb01 + (int64_t) i11 * nb02 + (int64_t) i12 * nb03;
+        float      * dst_row  = dst + i10 * s1 + i11 * s2 + i12 * s3;
+
+        const block_q8_0 * b = (const block_q8_0 *) src0_row + ib;
+        const float d = __half2float(b->d);
+
+        // block_q8_0 e' lungo 34 byte (allineato a 2 byte): carica 4 int8 tramite due letture uint16_t sicure
+        const uint16_t * q16 = (const uint16_t *) (b->qs + 4 * t_in_blk);
+        const uint32_t   q32 = (uint32_t) q16[0] | ((uint32_t) q16[1] << 16);
+
+        const float4 out = make_float4(
+            d * (float) (int8_t) (q32 & 0xffu),
+            d * (float) (int8_t) ((q32 >> 8) & 0xffu),
+            d * (float) (int8_t) ((q32 >> 16) & 0xffu),
+            d * (float) (int8_t) ((q32 >> 24) & 0xffu));
+
+        ((float4 *) (dst_row + ib * QK8_0 + 4 * t_in_blk))[0] = out;
+    }
+}
+
 template<typename dst_t>
 static __global__ void k_get_rows_float_vec(
         const dst_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
@@ -345,6 +411,28 @@ static void ggml_cuda_get_rows_switch_src0_type(
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_Q8_0:
+            if constexpr (std::is_same_v<dst_t, float>) {
+                const int threads_per_row = (int) ((ne00 / QK8_0) * 8);
+                if (ne00 > 0 && (ne00 % QK8_0 == 0) && threads_per_row <= CUDA_GET_ROWS_BLOCK_SIZE &&
+                    (nb1 % 16 == 0) && (nb2 % 16 == 0) && (nb3 % 16 == 0) &&
+                    (((uintptr_t) dst_d) % 16 == 0) && ne12 > 0 &&
+                    ne11 <= std::numeric_limits<uint32_t>::max() / ne12) {
+                    const int rows_per_block = CUDA_GET_ROWS_BLOCK_SIZE / threads_per_row;
+                    const int64_t nblocks_x  = (ne10 + rows_per_block - 1) / rows_per_block;
+                    const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
+                    const dim3 block_nums(nblocks_x, 1, MIN(ne11 * ne12, UINT16_MAX));
+                    const uint3 ne12_fdv = init_fastdiv_values(ne12);
+                    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, stream};
+                    ggml_cuda_kernel_launch(k_get_rows_q8_0_f32, launch_params,
+                        src0_d, src1_d, (float *) dst_d,
+                        ne00, ne10, ne11, ne12_fdv,
+                        nb1 / sizeof(float), nb2 / sizeof(float), nb3 / sizeof(float),
+                        nb01, nb02, nb03,
+                        nb10 / sizeof(int32_t), nb11 / sizeof(int32_t), nb12 / sizeof(int32_t),
+                        rows_per_block, threads_per_row);
+                    break;
+                }
+            }
             get_rows_cuda_q<QK8_0, QR8_0, dequantize_q8_0>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
