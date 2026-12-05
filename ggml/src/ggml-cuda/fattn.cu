@@ -106,21 +106,208 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     // the dependent grid reads indices, signal once the row is complete
     ggml_cuda_pdl_lc();
 }
+
+// [PATCH MI50 gfx906] GGML_MI50_OPT_SPARSE_COMPACT_FAST: parallelize sparse mask compaction across all CUs
+template <int ncols1, bool oob>
+__launch_bounds__(256, 1)
+static __global__ void flash_attn_mask_compact_phase1(
+        const half * mask_ptr, uint64_t * bitmask_base, int32_t * chunk_counts_base,
+        const int ne30, const int n_queries, const int64_t s31, const int64_t s33, const int n_words) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps = 256 / warp_size;
+    const int tid      = threadIdx.x;
+    const int warp     = tid / warp_size;
+    const int lane     = tid % warp_size;
+    const int part     = blockIdx.x;
+    const int n_parts  = gridDim.x;
+    const int group    = blockIdx.y;
+    const int sequence = blockIdx.z;
+
+    const int q0 = group * ncols1;
+    const int q1 = min(q0 + ncols1, n_queries);
+    const half * mask = mask_ptr + sequence * s33 + q0 * s31;
+
+    const int64_t list_idx = int64_t(sequence) * gridDim.y + group;
+    uint64_t * list_bits   = bitmask_base + list_idx * n_words;
+    int32_t  * list_counts = chunk_counts_base + list_idx * n_parts;
+
+    const int words_per_part = (n_words + n_parts - 1) / n_parts;
+    const int w0 = min(n_words, part * words_per_part);
+    const int w1 = min(n_words, w0 + words_per_part);
+
+    int warp_sel_count = 0;
+    for (int w_base = w0; w_base < w1; w_base += nwarps) {
+        const int w = w_base + warp;
+        bool sel = false;
+        if (w < w1) {
+            const int i = w * warp_size + lane;
+            if (i < ne30) {
+#pragma unroll
+                for (int q = 0; q < ncols1; ++q) {
+                    sel |= (!oob || q < q1 - q0) && isfinite(__half2float(mask[q * s31 + i]));
+                }
+            }
+        }
+        const ggml_cuda_thread_mask_t m = ggml_cuda_ballot((int) sel);
+        if (w < w1 && lane == 0) {
+            list_bits[w] = (uint64_t) m;
+            warp_sel_count += ggml_cuda_popc(m);
+        }
+    }
+
+    __shared__ int warp_sums[nwarps];
+    if (lane == 0) {
+        warp_sums[warp] = warp_sel_count;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int s = 0;
+#pragma unroll
+        for (int iw = 0; iw < nwarps; ++iw) {
+            s += warp_sums[iw];
+        }
+        list_counts[part] = s;
+    }
+}
+
+__launch_bounds__(256, 1)
+static __global__ void flash_attn_mask_compact_phase2(
+        const uint64_t * bitmask_base, const int32_t * chunk_counts_base,
+        int32_t * indices_ptr, int32_t * counts_ptr,
+        const int n_words, const int n_kv_max) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps = 256 / warp_size;
+    const int tid      = threadIdx.x;
+    const int warp     = tid / warp_size;
+    const int lane     = tid % warp_size;
+    const int part     = blockIdx.x;
+    const int n_parts  = gridDim.x;
+    const int group    = blockIdx.y;
+    const int sequence = blockIdx.z;
+
+    const int64_t list_idx   = int64_t(sequence) * gridDim.y + group;
+    const uint64_t * list_bits   = bitmask_base + list_idx * n_words;
+    const int32_t  * list_counts = chunk_counts_base + list_idx * n_parts;
+    int32_t        * indices     = indices_ptr + list_idx * n_kv_max;
+
+    __shared__ int part_base_s;
+    __shared__ int total_count_s;
+    __shared__ int row_off_s;
+    __shared__ int chunk_base_s;
+    __shared__ int warp_cnt[nwarps];
+    __shared__ int warp_off[nwarps];
+
+    if (tid == 0) {
+        int base = 0;
+        int total = 0;
+        for (int p = 0; p < n_parts; ++p) {
+            const int c = list_counts[p];
+            if (p < part) {
+                base += c;
+            }
+            total += c;
+        }
+        part_base_s = base;
+        total_count_s = total;
+        row_off_s = base;
+        if (part == 0) {
+            counts_ptr[list_idx] = min(total, n_kv_max);
+        }
+    }
+    __syncthreads();
+
+    const int words_per_part = (n_words + n_parts - 1) / n_parts;
+    const int w0 = min(n_words, part * words_per_part);
+    const int w1 = min(n_words, w0 + words_per_part);
+
+    if (part_base_s < n_kv_max) {
+        for (int w_base = w0; w_base < w1; w_base += nwarps) {
+            const int w = w_base + warp;
+            const uint64_t m64 = (w < w1) ? list_bits[w] : 0ULL;
+            const ggml_cuda_thread_mask_t m = (ggml_cuda_thread_mask_t) m64;
+            if (lane == 0) {
+                warp_cnt[warp] = ggml_cuda_popc(m);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int off = 0;
+#pragma unroll
+                for (int iw = 0; iw < nwarps; ++iw) {
+                    const int c = warp_cnt[iw];
+                    warp_off[iw] = off;
+                    off += c;
+                }
+                chunk_base_s = row_off_s;
+                row_off_s += off;
+            }
+            __syncthreads();
+            if (w < w1) {
+                const ggml_cuda_thread_mask_t bit = (ggml_cuda_thread_mask_t) 1 << lane;
+                if (m & bit) {
+                    const ggml_cuda_thread_mask_t lane_mask = lane == 0 ? 0 : (bit - 1);
+                    const int dst_pos = chunk_base_s + warp_off[warp] + ggml_cuda_popc(m & lane_mask);
+                    if (dst_pos < n_kv_max) {
+                        indices[dst_pos] = w * warp_size + lane;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int valid_count = min(total_count_s, n_kv_max);
+    for (int i = valid_count + part * blockDim.x + tid; i < n_kv_max; i += n_parts * blockDim.x) {
+        indices[i] = -1;
+    }
+}
 #endif // !defined(GGML_USE_MUSA)
 
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream,
+        ggml_cuda_pool * pool) {
 #ifdef GGML_USE_MUSA
-    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
+    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream, pool);
     GGML_ABORT("sparse flash attention is not supported on MUSA");
 #else
     const int64_t s31 = mask->nb[1] / sizeof(half);
     const int64_t s33 = mask->nb[3] / sizeof(half);
-    const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
-    const dim3 block_dim(256, 1, 1);
-    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+    const int32_t n_groups = (n_queries + ncols1 - 1) / ncols1;
+    const int32_t ne30 = (int32_t) mask->ne[0];
     // the last group of queries is partial only if ncols1 does not divide n_queries
     GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+
+    static const bool opt_sparse_compact_fast = []() {
+        const char * v = getenv("GGML_MI50_OPT_SPARSE_COMPACT_FAST");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    if (opt_sparse_compact_fast && pool != nullptr && ne30 >= 8192) {
+        const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+        const int64_t total_lists = int64_t(n_groups) * mask->ne[3];
+        const int32_t n_parts = total_lists <= 8 ? 64 : (total_lists <= 32 ? 16 : 8);
+        const int32_t n_words = (ne30 + warp_size - 1) / warp_size;
+        const size_t bitmask_u64 = size_t(total_lists) * n_words;
+        const size_t counts_u64  = (size_t(total_lists) * n_parts + 1) / 2;
+        ggml_cuda_pool_alloc<uint64_t> tmp_alloc(*pool, bitmask_u64 + counts_u64);
+        uint64_t * bitmask_ptr = tmp_alloc.get();
+        int32_t  * chunk_counts_ptr = (int32_t *) (bitmask_ptr + bitmask_u64);
+
+        const dim3 grid_par(n_parts, n_groups, mask->ne[3]);
+        const dim3 block_par(256, 1, 1);
+        const ggml_cuda_kernel_launch_params lp_par(grid_par, block_par, 0, stream);
+        const auto kernel1 = ncols1 == 1        ? flash_attn_mask_compact_phase1<1, false> :
+                             n_queries % 8 != 0 ? flash_attn_mask_compact_phase1<8, true>  :
+                                                  flash_attn_mask_compact_phase1<8, false>;
+        ggml_cuda_kernel_launch(kernel1, lp_par,
+            (const half *) mask->data, bitmask_ptr, chunk_counts_ptr, ne30, n_queries, s31, s33, n_words);
+        ggml_cuda_kernel_launch(flash_attn_mask_compact_phase2, lp_par,
+            bitmask_ptr, chunk_counts_ptr, indices, counts, n_words, n_kv_max);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const dim3 blocks_num(n_groups, mask->ne[3], 1);
+    const dim3 block_dim(256, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
     const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
                                              flash_attn_mask_to_sparse_indices<8, false>;
@@ -868,6 +1055,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
+
+#if defined(GGML_USE_HIP)
+    static const bool opt_vec_sparse = []() {
+        const char * v = getenv("GGML_MI50_OPT_FA_VEC_SPARSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    if (opt_vec_sparse && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0])) {
+        if (Q->ne[1] == 1 && (ggml_is_quantized(K->type) || ggml_is_quantized(V->type)) &&
+                can_use_vector_kernel && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+        return tile_kernel;
+    }
+#endif
 
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {

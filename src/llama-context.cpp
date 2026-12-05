@@ -276,8 +276,13 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: sharing target output head (%s) with MTP draft context (was %s)\n",
                 __func__, ggml_type_name(model_other->output->type), ggml_type_name(m_self->output->type));
             m_self->output   = model_other->output;
-            m_self->output_s = model_other->output_s;
             m_self->output_b = model_other->output_b;
+            if (auto * s = model_other->w_scales.get(model_other->output)) {
+                m_self->w_scales.scale[m_self->output] = s;
+            }
+            if (auto * is = model_other->w_scales.get_input(model_other->output)) {
+                m_self->w_scales.input_scale[m_self->output] = is;
+            }
         }
     }
 
