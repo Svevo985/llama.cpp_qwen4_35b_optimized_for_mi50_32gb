@@ -1745,9 +1745,9 @@ bool llama_context::copy_h_nextn_rows_dev(int64_t dst_row0, llama_context * src_
         } else {
             src_ctx->synchronize();
         }
-    } else if (ev_h_nextn_written_recorded) {
-        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_written.get());
     }
+    // Quando same_ctx == true la copia asincrona gira sullo stesso stream che ha registrato ev_h_nextn_written:
+    // l'ordine FIFO sullo stream garantisce la dipendenza senza un hipStreamWaitEvent ridondante.
 
     if (!src_ctx->h_nextn_backend || !h_nextn_backend) {
         return false;

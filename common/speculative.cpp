@@ -2159,13 +2159,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
         std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
 
+        // Scansione diretta O(n_tokens) invece di O(n_tokens * n_seq) per ridurre l'overhead host in process()
         for (int k = 0; k < n_tokens; ++k) {
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (batch_in.tokens[k].seq_id == seq_id) {
-                    i_batch_end[seq_id] = k;
-                    if (i_batch_beg[seq_id] < 0) {
-                        i_batch_beg[seq_id] = k;
-                    }
+            const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
+            if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+                i_batch_end[seq_id] = k;
+                if (i_batch_beg[seq_id] < 0) {
+                    i_batch_beg[seq_id] = k;
                 }
             }
         }
@@ -2409,40 +2409,64 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
-                auto * smpl = smpls[seq_id].get();
-
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
                 const float * h_row = (dev_rows && dev_draft) ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                llama_token id = LLAMA_TOKEN_NULL;
 
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
-
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                // Fast-path greedy MTP: quando non servono probabilita' di rejection (result_q == nullptr)
+                // ne' soglia p_min (> 0), prende direttamente l'argmax dai candidati backend top-k evitando
+                // allocazioni, sort completo e softmax lato CPU su ogni step draft.
+                const float       * sampled_logits = nullptr;
+                const llama_token * sampled_ids    = nullptr;
+                const uint32_t      n_cand         = (!dparams.at(seq_id).result_q && params.p_min <= 0.0f && backend_chains[seq_id] != nullptr)
+                                                       ? llama_get_sampled_logits_count_ith(ctx_dft, i_last[seq_id])
+                                                       : 0;
+                if (n_cand > 0) {
+                    sampled_logits = llama_get_sampled_logits_ith(ctx_dft, i_last[seq_id]);
+                    sampled_ids    = llama_get_sampled_candidates_ith(ctx_dft, i_last[seq_id]);
                 }
 
-                // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                if (n_cand > 0 && sampled_logits != nullptr && sampled_ids != nullptr) {
+                    uint32_t best = 0;
+                    for (uint32_t k = 1; k < n_cand; ++k) {
+                        if (sampled_logits[k] > sampled_logits[best]) {
+                            best = k;
+                        }
+                    }
+                    id = sampled_ids[best];
+                } else {
+                    auto * smpl = smpls[seq_id].get();
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
-                    drafting[seq_id] = false;
-                    n_drafting--;
+                    const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                    continue;
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
+
+                    // add drafted token for each sequence
+                    id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+
+                    // only collect very high-confidence draft tokens
+                    if (cur_p->data[0].p < params.p_min) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+
+                        continue;
+                    }
+
+                    common_sampler_accept(smpl, id, true);
+
+                    if (auto * result_q = dparams.at(seq_id).result_q) {
+                        result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                    }
                 }
-
-                common_sampler_accept(smpl, id, true);
 
                 auto & dp = dparams.at(seq_id);
                 auto & result = *dp.result;
 
                 result.push_back(id);
-
-                if (dp.result_q) {
-                    dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
-                }
 
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
