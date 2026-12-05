@@ -1032,6 +1032,71 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 }
 
 
+// Controlli strutturali buffer-independent per graph_optimize (evita accessi a tensor->buffer/data prima di gallocr)
+static bool ggml_cuda_should_fuse_hc_post_gate_3(const struct ggml_cgraph * cgraph, int node_idx) {
+    std::initializer_list<enum ggml_op> ops = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        return false;
+    }
+
+    const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
+    const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
+
+    return ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 2, 1}}) &&
+           ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+           ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+           sigmoid->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
+           sigmoid->src[0]->nb[0] == sizeof(float) &&
+           ggml_are_same_shape(sigmoid->src[0], scale_out);
+}
+
+static bool ggml_cuda_should_fuse_rms_norm_gated_sigmoid(const struct ggml_cgraph * cgraph, int node_idx) {
+    std::initializer_list<enum ggml_op> ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3 })) {
+        return false;
+    }
+
+    const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+    const ggml_tensor * mul_w    = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * sigmoid  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * mul_gate = cgraph->nodes[node_idx + 3];
+
+    const ggml_type type = rms_norm->type;
+    if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) || rms_norm->src[0]->type != type ||
+        rms_norm->src[0]->nb[0] != ggml_type_size(type)) {
+        return false;
+    }
+    if (mul_w->src[0] != rms_norm && mul_w->src[1] != rms_norm) {
+        return false;
+    }
+    const ggml_tensor * mul_w_src = (mul_w->src[0] == rms_norm) ? mul_w->src[1] : mul_w->src[0];
+    if (mul_w_src->type != GGML_TYPE_F32 || mul_w->type != type) {
+        return false;
+    }
+    if (rms_norm == mul_w->src[1] && !ggml_are_same_shape(mul_w->src[0], rms_norm)) {
+        return false;
+    }
+    if (mul_w_src->nb[0] != ggml_type_size(mul_w_src->type) || !ggml_are_same_shape(mul_w, rms_norm)) {
+        return false;
+    }
+    if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || sigmoid->type != type) {
+        return false;
+    }
+    const ggml_tensor * gate_src = sigmoid->src[0];
+    if ((gate_src->type != GGML_TYPE_F32 && gate_src->type != type) ||
+        gate_src->nb[0] != ggml_type_size(gate_src->type) ||
+        !ggml_can_repeat(gate_src, mul_w)) {
+        return false;
+    }
+    const bool wired_gate = (mul_gate->src[0] == mul_w && mul_gate->src[1] == sigmoid) ||
+                            (mul_gate->src[0] == sigmoid && mul_gate->src[1] == mul_w);
+    if (!wired_gate || mul_gate->type != type || !ggml_are_same_shape(mul_w, sigmoid) ||
+        !ggml_are_same_shape(mul_gate, rms_norm)) {
+        return false;
+    }
+    return true;
+}
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -1135,6 +1200,29 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             ggml_get_op_params_f32(scale_in, 1) == 0.0f && ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
             scale_in->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
             ggml_are_same_shape(scale_in->src[0], scale_out)) {
+            int out_nodes[] = { node_idx + 3 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    // Catena a 3 op di qwen4exp build_hc_combine: SIGMOID(inject) -> SCALE(2.0) -> DSV4_HC_POST
+    // (lo scale(1/hc) avviene in build_hc_mix prima del blocco attn/GDN/MoE, quindi non e' adiacente nel cgraph)
+    std::initializer_list<enum ggml_op> hc_post_gate_3_ops = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+    if (is_equal(hc_post_gate_3_ops, ops)) {
+        if (ggml_cuda_should_fuse_hc_post_gate_3(cgraph, node_idx)) {
+            int out_nodes[] = { node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    // Catena a 4 op di qwen4exp build_norm_gated (GDN): RMS_NORM(x) -> MUL(pesi) -> SIGMOID(gate) -> MUL(norm, gated)
+    std::initializer_list<enum ggml_op> rms_norm_gated_sigmoid_ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+
+    if (is_equal(rms_norm_gated_sigmoid_ops, ops)) {
+        if (ggml_cuda_should_fuse_rms_norm_gated_sigmoid(cgraph, node_idx)) {
             int out_nodes[] = { node_idx + 3 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
@@ -2444,6 +2532,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    // Controlla la fusione a 4 op (RMS_NORM + MUL + SIGMOID + MUL) prima di RMS_NORM + MUL per non spezzare il pattern GDN
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_rms_norm_gated_sigmoid_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3]);
+        return 3;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
@@ -2484,6 +2578,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
@@ -2530,6 +2629,28 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // Mantiene vivi gli ingressi (es. gate z_2d o inject) fino al nodo finale fuso per evitare aliasing di ggml_gallocr.
+        // Usa i predicati strutturali buffer-independent perche' ggml_gallocr non ha ancora allocato tensor->buffer.
+        if (i + 3 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_RMS_NORM &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 3]->op == GGML_OP_MUL &&
+                ggml_cuda_should_fuse_rms_norm_gated_sigmoid(cgraph, i)) {
+            add_alloc_deps(i, i + 3);
+            i += 3;
+            continue;
+        }
+        if (i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST &&
+                ggml_cuda_should_fuse_hc_post_gate_3(cgraph, i)) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

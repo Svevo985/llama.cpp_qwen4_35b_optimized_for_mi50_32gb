@@ -202,6 +202,52 @@ static __global__ void dsv4_hc_post_f32(
     dst[i0*sd0 + idst*sd1 + it*sd2] = sum;
 }
 
+// Percorso vettorizzato per il caso comune qwen4exp (comb == nullptr, hc == 4, float4 allineato):
+// ogni thread elabora tutti e 4 gli stream per la stessa tupla (i0_4, it), caricando x una sola volta
+// invece di 4 e riducendo di 4x le valutazioni di expf e le divisioni intere a 64 bit.
+template <bool gated>
+static __global__ void dsv4_hc_post_f32_hc4_vec(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        float * __restrict__ dst,
+        int64_t n_embd4,
+        int64_t sx1,
+        int64_t sr1,
+        int64_t sr2,
+        int64_t sp0,
+        int64_t sp1,
+        int64_t sd1,
+        int64_t sd2,
+        float gate_scale_in,
+        float gate_scale_out) {
+    ggml_cuda_pdl_lc();
+    const int64_t i0_4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i0_4 >= n_embd4) {
+        return;
+    }
+    const int64_t it = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+
+    const float4 xv = ((const float4 *) (x + it * sx1))[i0_4];
+    const float * post_it = post + it * sp1;
+
+#pragma unroll
+    for (int idst = 0; idst < DSV4_HC; ++idst) {
+        float p = post_it[idst * sp0];
+        if constexpr (gated) {
+            p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
+        }
+        const float4 rv = ((const float4 *) (residual + idst * sr1 + it * sr2))[i0_4];
+        ((float4 *) (dst + idst * sd1 + it * sd2))[i0_4] = make_float4(
+            rv.x + xv.x * p,
+            rv.y + xv.y * p,
+            rv.z + xv.z * p,
+            rv.w + xv.w * p);
+    }
+}
+
 void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * mixes = dst->src[0];
     const ggml_tensor * scale = dst->src[1];
@@ -286,12 +332,15 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const ggml_tensor * residual = dst->src[1];
     const ggml_tensor * comb     = dst->src[3];
 
-    // when fused, read the raw post weights from before the SCALE -> SIGMOID -> SCALE chain
-    const bool          gated = gate_scale_in != nullptr;
-    const ggml_tensor * post  = gated ? gate_scale_in->src[0] : dst->src[2];
+    // Supporta sia la catena a 4 nodi (SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST) sia quella a 3 nodi di qwen4exp
+    // (SIGMOID -> SCALE -> DSV4_HC_POST), evitando due lanci di kernel separati per ogni build_hc_combine.
+    const bool          gated = (gate_scale_in != nullptr) || (gate_scale_out != nullptr);
+    const ggml_tensor * post  = gate_scale_in  ? gate_scale_in->src[0]
+                              : gate_scale_out ? gate_scale_out->src[0]->src[0]
+                              : dst->src[2];
 
-    const float gate_in  = gated ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
-    const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+    const float gate_in  = gate_scale_in  ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
+    const float gate_out = gate_scale_out ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(residual->type == GGML_TYPE_F32);
@@ -313,6 +362,37 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int64_t hc       = residual->ne[1];
 
     const int block_size = 256;
+    const size_t sx0 = nbx0 / sizeof(float);
+    const size_t sx1 = nbx1 / sizeof(float);
+    const size_t sr0 = nbr0 / sizeof(float);
+    const size_t sr1 = nbr1 / sizeof(float);
+    const size_t sr2 = nbr2 / sizeof(float);
+    const size_t sp0 = nbp0 / sizeof(float);
+    const size_t sp1 = nbp1 / sizeof(float);
+    const size_t sd0 = nbd0 / sizeof(float);
+    const size_t sd1 = nbd1 / sizeof(float);
+    const size_t sd2 = nbd2 / sizeof(float);
+
+    // Usa il fast-path float4 su hc == 4 senza comb quando puntatori e stride sono allineati a 16 byte
+    const bool use_hc4_vec = !comb && hc == DSV4_HC && n_embd % 4 == 0 && n_tokens > 0 && n_tokens <= 65535 &&
+        sx0 == 1 && sr0 == 1 && sd0 == 1 &&
+        (sx1 % 4 == 0) && (sr1 % 4 == 0) && (sr2 % 4 == 0) && (sd1 % 4 == 0) && (sd2 % 4 == 0) &&
+        ((uintptr_t) x->data % 16 == 0) && ((uintptr_t) residual->data % 16 == 0) && ((uintptr_t) dst->data % 16 == 0);
+
+    if (use_hc4_vec) {
+        const int64_t n_embd4 = n_embd / 4;
+        const dim3 block_dims(block_size, 1, 1);
+        const dim3 grid_dims((n_embd4 + block_size - 1) / block_size, n_tokens, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+        auto kernel_vec = gated ? dsv4_hc_post_f32_hc4_vec<true> : dsv4_hc_post_f32_hc4_vec<false>;
+        ggml_cuda_kernel_launch(kernel_vec, launch_params,
+                (const float *) x->data, (const float *) residual->data, (const float *) post->data, (float *) dst->data,
+                n_embd4,
+                sx1, sr1, sr2, sp0, sp1, sd1, sd2,
+                gate_in, gate_out);
+        return;
+    }
+
     const int64_t nr = n_embd * hc * n_tokens;
     const dim3 block_dims(block_size, 1, 1);
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
