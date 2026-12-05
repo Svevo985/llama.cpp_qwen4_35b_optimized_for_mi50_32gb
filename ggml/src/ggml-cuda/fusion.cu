@@ -1,10 +1,12 @@
 #include "fusion.cuh"
+#include "fattn.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "lightning-indexer.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -1097,6 +1099,79 @@ static bool ggml_cuda_should_fuse_rms_norm_gated_sigmoid(const struct ggml_cgrap
     return true;
 }
 
+// Predicato buffer-independent per la fusione QSA Q8_0 zero-copy:
+// [GET_ROWS(kpool_cache.pooled Q8_0), RESHAPE, FILL(weights), LIGHTNING_INDEXER] -> un solo kernel indiretto.
+static bool ggml_cuda_should_fuse_qsa_q8_indexer(const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool opt_q8_indirect = []() {
+        const char * v = std::getenv("GGML_MI50_OPT_Q8_INDIRECT_INDEXER");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!opt_q8_indirect) {
+        return false;
+    }
+
+    std::initializer_list<enum ggml_op> ops = {
+        GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER
+    };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3 })) {
+        return false;
+    }
+
+    const ggml_tensor * get_rows = cgraph->nodes[node_idx];
+    const ggml_tensor * reshape  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * fill_w   = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * indexer  = cgraph->nodes[node_idx + 3];
+
+    // Verifica il cablaggio esatto: GET_ROWS -> RESHAPE -> LIGHTNING_INDEXER(src[1]), FILL -> LIGHTNING_INDEXER(src[2])
+    if (!ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {3, 1, 1}, {3, 2, 2}})) {
+        return false;
+    }
+    if (reshape->view_src != get_rows || reshape->view_offs != 0) {
+        return false;
+    }
+
+    const ggml_tensor * k_src      = get_rows->src[0];
+    const ggml_tensor * pool_cells = get_rows->src[1];
+    const ggml_tensor * q          = indexer->src[0];
+    const ggml_tensor * m          = indexer->src[3];
+
+    if (!k_src || !pool_cells || !q || !m) {
+        return false;
+    }
+    if (k_src->type != GGML_TYPE_Q8_0 || k_src->ne[0] != 128 || k_src->ne[2] != 1 || k_src->ne[3] != 1 ||
+        k_src->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) ||
+        k_src->nb[1] < ggml_row_size(GGML_TYPE_Q8_0, 128) || (k_src->nb[1] % 2) != 0) {
+        return false;
+    }
+    if (pool_cells->type != GGML_TYPE_I32 || pool_cells->nb[0] != sizeof(int32_t) ||
+        pool_cells->ne[1] != 1 || pool_cells->ne[2] != 1 || pool_cells->ne[3] != 1) {
+        return false;
+    }
+    if (get_rows->type != GGML_TYPE_F32 || reshape->type != GGML_TYPE_F32 || !ggml_is_contiguous(reshape) ||
+        reshape->ne[0] != 128 || reshape->ne[1] != 1 || reshape->ne[2] != pool_cells->ne[0] || reshape->ne[3] != 1) {
+        return false;
+    }
+    if (fill_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(fill_w) ||
+        fill_w->ne[0] != 4 || fill_w->ne[1] != q->ne[2] || fill_w->ne[2] != 1 || fill_w->ne[3] != 1) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || q->ne[0] != 128 || q->ne[1] != 4 ||
+        q->ne[2] < 1 || q->ne[2] > 4 || q->ne[3] != 1 ||
+        q->nb[0] != sizeof(float) || (q->nb[1] % 16) != 0 || (q->nb[2] % 16) != 0 || (q->nb[3] % 16) != 0) {
+        return false;
+    }
+    if (m->type != GGML_TYPE_F16 || m->nb[0] != sizeof(half) ||
+        m->ne[0] != pool_cells->ne[0] || m->ne[1] != q->ne[2] || m->ne[2] != 1 || m->ne[3] != 1 ||
+        (m->nb[1] % sizeof(half)) != 0 || (m->nb[2] % sizeof(half)) != 0 || (m->nb[3] % sizeof(half)) != 0) {
+        return false;
+    }
+    if (indexer->type != GGML_TYPE_F32 || indexer->nb[0] != sizeof(float) ||
+        indexer->nb[0] > indexer->nb[1] || indexer->nb[1] > indexer->nb[2] || indexer->nb[2] > indexer->nb[3]) {
+        return false;
+    }
+    return true;
+}
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -1223,6 +1298,19 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
     if (is_equal(rms_norm_gated_sigmoid_ops, ops)) {
         if (ggml_cuda_should_fuse_rms_norm_gated_sigmoid(cgraph, node_idx)) {
+            int out_nodes[] = { node_idx + 3 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    // Catena QSA Q8_0 zero-copy: GET_ROWS(Q8_0) -> RESHAPE -> FILL(weights) -> LIGHTNING_INDEXER
+    std::initializer_list<enum ggml_op> qsa_q8_indexer_ops = {
+        GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER
+    };
+
+    if (is_equal(qsa_q8_indexer_ops, ops)) {
+        if (ggml_cuda_should_fuse_qsa_q8_indexer(cgraph, node_idx)) {
             int out_nodes[] = { node_idx + 3 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
@@ -2206,6 +2294,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    // QSA Q8_0 zero-copy: GET_ROWS(Q8_0) + RESHAPE + FILL(weights) + LIGHTNING_INDEXER
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER }, {})) {
+        ggml_cuda_op_lightning_indexer_q8_indirect(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + 2], cgraph->nodes[i + 3]);
+        return 3;
+    }
+
     // Snake activation: y = x + sin(a*x)^2 * inv_b
     // Naive 5-op decomposition emitted by frontends: mul -> sin -> sqr -> mul -> add
     if (ggml_can_fuse_subgraph(cgraph, i,
@@ -2641,6 +2735,16 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             i += 3;
             continue;
         }
+        if (i + 3 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_GET_ROWS &&
+                cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
+                cgraph->nodes[i + 2]->op == GGML_OP_FILL &&
+                cgraph->nodes[i + 3]->op == GGML_OP_LIGHTNING_INDEXER &&
+                ggml_cuda_should_fuse_qsa_q8_indexer(cgraph, i)) {
+            add_alloc_deps(i, i + 3);
+            i += 3;
+            continue;
+        }
         if (i + 2 < cgraph->n_nodes &&
                 cgraph->nodes[i]->op == GGML_OP_UNARY &&
                 cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
@@ -2733,4 +2837,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
         }
     }
+#if defined(GGML_USE_HIP)
+    // [PATCH MI50 gfx906 - C2+C3] Mantiene vivi gli ingressi di TOP_K_MASK (top_k, score, blocks, extra)
+    // fino a FLASH_ATTN_EXT perche' la compattazione diretta legge da essi saltando la maschera F16.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * fa = cgraph->nodes[i];
+        if (ggml_cuda_flash_attn_can_direct_compact_gqa_q8(cuda_ctx->device, fa)) {
+            const ggml_tensor * mask_raw = ggml_cuda_unwrap_top_k_mask(fa->src[3]);
+            for (int j = 1; j <= 4; ++j) {
+                if (mask_raw && mask_raw->src[j]) {
+                    params->add_alloc_dep(params->user_data, mask_raw->src[j], fa);
+                }
+            }
+        }
+    }
+#endif
 }

@@ -1,3 +1,4 @@
+#include <unordered_set>
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -3528,6 +3529,47 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaEventRecord(prof_recs[idx].ev1, cuda_ctx->stream()));
             };
 
+#if defined(GGML_USE_HIP)
+            // [PATCH MI50 gfx906 - C2+C3] Pre-scansione sicura: salta TOP_K_MASK e il relativo FILL(keep=0)
+            // solo quando l'unico consumer nel grafo e' un FLASH_ATTN_EXT gestito da direct compact + GQA-4 Q8_0.
+            std::unordered_set<const ggml_tensor *> skip_direct_mask_nodes;
+            if (GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                std::unordered_map<const ggml_tensor *, int> mask_use_cnt;
+                for (int k = 0; k < cgraph->n_nodes; ++k) {
+                    const ggml_tensor * n = cgraph->nodes[k];
+                    for (int s_idx = 0; s_idx < GGML_MAX_SRC; ++s_idx) {
+                        if (n->src[s_idx]) {
+                            mask_use_cnt[n->src[s_idx]]++;
+                        }
+                    }
+                }
+                for (int k = 0; k < cgraph->n_nodes; ++k) {
+                    const ggml_tensor * fa = cgraph->nodes[k];
+                    if (ggml_cuda_flash_attn_can_direct_compact_gqa_q8(cuda_ctx->device, fa)) {
+                        // Verifica che l'intera catena sel_raw -> (eventuali RESHAPE/VIEW) -> fa abbia use_cnt == 1
+                        const ggml_tensor * cur_m = fa->src[3];
+                        bool single_use_chain = true;
+                        while (cur_m && (cur_m->op == GGML_OP_RESHAPE || cur_m->op == GGML_OP_VIEW) && cur_m->view_src && cur_m->view_offs == 0) {
+                            if (mask_use_cnt[cur_m] != 1 || (cur_m->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                                single_use_chain = false;
+                                break;
+                            }
+                            cur_m = cur_m->view_src;
+                        }
+                        if (single_use_chain && cur_m && cur_m->op == GGML_OP_TOP_K_MASK &&
+                                mask_use_cnt[cur_m] == 1 && (cur_m->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                            skip_direct_mask_nodes.insert(cur_m);
+                            const ggml_tensor * keep = cur_m->src[0];
+                            if (keep && keep->op == GGML_OP_FILL &&
+                                    mask_use_cnt[keep] == 1 && (keep->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                skip_direct_mask_nodes.insert(keep);
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3578,6 +3620,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                     continue;
                 }
+#if defined(GGML_USE_HIP)
+                if (!skip_direct_mask_nodes.empty() && skip_direct_mask_nodes.count(node)) {
+                    continue;
+                }
+#endif
 
                 size_t pidx = prof ? prof_begin((std::string("FUSED_") + ggml_op_name(node->op)).c_str()) : 0;
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);

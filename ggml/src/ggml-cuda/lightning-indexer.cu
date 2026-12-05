@@ -639,6 +639,238 @@ static __global__ void lightning_indexer_kernel_tile(
         );                                                                                  \
     } else
 
+// Kernel fuso zero-copy per QSA Q8_0: legge direttamente i block_q8_0 da kpool_cache.pooled via pool_cells,
+// evitando la dequantizzazione intermedia Q8_0->F32 (GET_ROWS) e il kernel FILL sui pesi costanti.
+// Riduce il traffico HBM dell'indexer da ~1,276 MB a ~150 MB per step a 200k ctx.
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int N_Q, int64_t N_EMBD, int64_t N_HEAD, bool USE_CONST_W>
+static __global__ void lightning_indexer_kernel_vec_nq_q8_indirect(
+        const float * Q, const char * K_q8, const int32_t * pool_cells,
+        const float * W, const float const_weight, const half * M, float * dst,
+        int64_t n_stream, int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb2, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk1_q8, size_t nbk3_q8,
+        size_t nbw1, size_t nbw3,
+        size_t nbm1, size_t nbm3,
+        int64_t nem3
+    ) {
+    GGML_UNUSED(n_stream);
+    GGML_UNUSED(n_batch);
+    GGML_UNUSED(nb2);
+
+    static_assert(N_EMBD == 128, "N_EMBD must be 128");
+    static_assert(N_HEAD == 4, "N_HEAD must be 4");
+    static_assert(WARP_SIZE == 32, "WARP_SIZE must be 32");
+
+    constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
+    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
+
+    const int i_stream = blockIdx.z;
+    const int i_warp   = threadIdx.y;
+    const int i_lane   = threadIdx.x;
+    const int tid      = i_warp * WARP_SIZE + i_lane;
+
+    const int start_kv_block = blockIdx.x * K_VECS_PER_BLOCK;
+    const int start_kv = start_kv_block + i_warp * K_VECS_PER_WARP;
+
+    __shared__ float  w_shared[N_Q][N_HEAD];
+    __shared__ float4 q_shared_f[N_Q][N_HEAD][N_EMBD / 4];
+
+    if constexpr (!USE_CONST_W) {
+        if (tid < N_Q * N_HEAD) {
+            const int iq = tid / N_HEAD;
+            const int ih = tid % N_HEAD;
+            const float * w_base = (const float *) ((const char *) W + iq * nbw1 + i_stream * nbw3);
+            w_shared[iq][ih] = w_base[ih];
+        }
+    }
+
+    constexpr int n_q_total = N_Q * N_HEAD * (N_EMBD / 4);
+    for (int idx = tid; idx < n_q_total; idx += THREADS_PER_BLOCK) {
+        const int iq     = idx / (N_HEAD * (N_EMBD / 4));
+        const int rem    = idx % (N_HEAD * (N_EMBD / 4));
+        const int i_head = rem / (N_EMBD / 4);
+        const int i_embd = rem % (N_EMBD / 4);
+        const char * q_base = (const char *) Q + iq * nbq2 + i_stream * nbq3;
+        q_shared_f[iq][i_head][i_embd] = *(const float4 *) (q_base + i_head * nbq1 + i_embd * sizeof(float4));
+    }
+
+    // Ogni lane gestisce 4 elementi di un block_q8_0: ib in [0..3], t_in_blk in [0..7]
+    const int ib       = i_lane >> 3;
+    const int t_in_blk = i_lane & 7;
+
+    // Carica e dequantizza ogni riga K Q8_0 indiretta UNA sola volta per tutti gli N_Q token
+    float4 k_reg_f[K_VECS_PER_WARP];
+#pragma unroll
+    for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+        const int i_kv = start_kv + k;
+        if (i_kv < n_kv) {
+            const int32_t cell = pool_cells[i_kv];
+            // nbk1_q8 puo' superare row_size(Q8_0, 128) perche' key_gate e pooled coesistono nella riga mem_idx
+            const char * k_row = K_q8 + (size_t) cell * nbk1_q8 + (size_t) i_stream * nbk3_q8;
+            const block_q8_0 * b = (const block_q8_0 *) k_row + ib;
+
+            // Lettura diretta sicura senza strict-aliasing UB (identica a k_get_rows_q8_0_f32)
+            const float d = __half2float(b->d);
+
+            const uint16_t * q16 = (const uint16_t *) (b->qs + 4 * t_in_blk);
+            const uint32_t   q32 = (uint32_t) q16[0] | ((uint32_t) q16[1] << 16);
+
+            k_reg_f[k] = make_float4(
+                d * (float) (int8_t) (q32 & 0xffu),
+                d * (float) (int8_t) ((q32 >> 8) & 0xffu),
+                d * (float) (int8_t) ((q32 >> 16) & 0xffu),
+                d * (float) (int8_t) ((q32 >> 24) & 0xffu));
+        } else {
+            k_reg_f[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+
+    __syncthreads();
+
+    float score_k[N_Q][K_VECS_PER_WARP] = {{ 0.0f }};
+
+#pragma unroll
+    for (int iq = 0; iq < N_Q; ++iq) {
+#pragma unroll
+        for (int ih = 0; ih < N_HEAD; ++ih) {
+            const float  w_val = USE_CONST_W ? const_weight : w_shared[iq][ih];
+            const float4 q_vec = q_shared_f[iq][ih][i_lane];
+            float qk[K_VECS_PER_WARP] = { 0.0f };
+
+#pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                ggml_cuda_mad(qk[k], q_vec.x, k_reg_f[k].x);
+                ggml_cuda_mad(qk[k], q_vec.y, k_reg_f[k].y);
+                ggml_cuda_mad(qk[k], q_vec.z, k_reg_f[k].z);
+                ggml_cuda_mad(qk[k], q_vec.w, k_reg_f[k].w);
+            }
+
+#pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                float sum = warp_reduce_sum<WARP_SIZE, true>(qk[k]);
+                if (i_lane == 0) {
+                    sum = (sum > 0.0f) ? sum : 0.0f;
+                    score_k[iq][k] += sum * w_val;
+                }
+            }
+        }
+    }
+
+    __shared__ float dst_shared[N_Q][K_VECS_PER_BLOCK];
+
+    if (i_lane == 0) {
+#pragma unroll
+        for (int iq = 0; iq < N_Q; ++iq) {
+#pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                dst_shared[iq][i_warp * K_VECS_PER_WARP + k] = score_k[iq][k];
+            }
+        }
+    }
+
+    __syncthreads();
+
+    if (tid < K_VECS_PER_BLOCK) {
+        const int i_kv = start_kv_block + tid;
+        if (i_kv < n_kv) {
+#pragma unroll
+            for (int iq = 0; iq < N_Q; ++iq) {
+                const half * m_base   = (const half *) ((const char *) M + iq * nbm1 + (i_stream % nem3) * nbm3);
+                float      * dst_base = (float *) ((char *) dst + iq * nb1 + i_stream * nb3);
+                dst_base[i_kv] = dst_shared[iq][tid] + __half2float(m_base[i_kv]);
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_lightning_indexer_q8_indirect(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * get_rows,
+        const ggml_tensor * fill_weights,
+        ggml_tensor * dst) {
+    const ggml_tensor * q          = dst->src[0];
+    const ggml_tensor * w          = dst->src[2];
+    const ggml_tensor * m          = dst->src[3];
+    const ggml_tensor * k_src_q8   = get_rows->src[0];
+    const ggml_tensor * pool_cells = get_rows->src[1];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(w->type == GGML_TYPE_F32);
+    GGML_ASSERT(m->type == GGML_TYPE_F16);
+    GGML_ASSERT(k_src_q8->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(pool_cells->type == GGML_TYPE_I32);
+
+    const int64_t n_embd   = q->ne[0];
+    const int64_t n_head   = q->ne[1];
+    const int64_t n_batch  = q->ne[2];
+    const int64_t n_stream = q->ne[3];
+    const int64_t n_kv     = pool_cells->ne[0];
+
+    GGML_ASSERT(n_embd == 128 && n_head == 4);
+    GGML_ASSERT(n_batch >= 1 && n_batch <= 4);
+    GGML_ASSERT(n_stream == 1);
+    GGML_ASSERT(pool_cells->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(k_src_q8->nb[1] >= ggml_row_size(GGML_TYPE_Q8_0, 128));
+
+    const bool use_const_w = (fill_weights != nullptr && fill_weights->op == GGML_OP_FILL);
+    float const_weight = 0.0f;
+    if (use_const_w) {
+        memcpy(&const_weight, fill_weights->op_params, sizeof(float));
+    }
+
+    const float   * q_d     = (const float   *) q->data;
+    const char    * k_q8_d  = (const char    *) k_src_q8->data;
+    const int32_t * cells_d = (const int32_t *) pool_cells->data;
+    const float   * w_d     = use_const_w ? nullptr : (const float *) w->data;
+    const half    * m_d     = (const half    *) m->data;
+    float         * dst_d   = (float         *) dst->data;
+
+    constexpr int K_VECS_PER_WARP  = 4;
+    constexpr int WARPS_PER_BLOCK  = 8;
+    constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
+
+    dim3 block(32, WARPS_PER_BLOCK);
+    int num_kv_blocks = (int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK);
+    dim3 grid(num_kv_blocks, 1, (unsigned int) n_stream);
+
+    auto launch_nq = [&](auto nq_tag) {
+        constexpr int N_Q = decltype(nq_tag)::value;
+        if (use_const_w) {
+            lightning_indexer_kernel_vec_nq_q8_indirect<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, N_Q, 128, 4, true>
+                <<<grid, block, 0, ctx.stream()>>>(
+                    q_d, k_q8_d, cells_d, w_d, const_weight, m_d, dst_d,
+                    n_stream, n_batch, n_kv,
+                    dst->nb[1], dst->nb[2], dst->nb[3],
+                    q->nb[1], q->nb[2], q->nb[3],
+                    k_src_q8->nb[1], k_src_q8->nb[3],
+                    w->nb[1], w->nb[3],
+                    m->nb[1], m->nb[3],
+                    m->ne[3]);
+        } else {
+            lightning_indexer_kernel_vec_nq_q8_indirect<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, N_Q, 128, 4, false>
+                <<<grid, block, 0, ctx.stream()>>>(
+                    q_d, k_q8_d, cells_d, w_d, const_weight, m_d, dst_d,
+                    n_stream, n_batch, n_kv,
+                    dst->nb[1], dst->nb[2], dst->nb[3],
+                    q->nb[1], q->nb[2], q->nb[3],
+                    k_src_q8->nb[1], k_src_q8->nb[3],
+                    w->nb[1], w->nb[3],
+                    m->nb[1], m->nb[3],
+                    m->ne[3]);
+        }
+    };
+
+    switch (n_batch) {
+        case 1: launch_nq(std::integral_constant<int, 1>{}); break;
+        case 2: launch_nq(std::integral_constant<int, 2>{}); break;
+        case 3: launch_nq(std::integral_constant<int, 3>{}); break;
+        case 4: launch_nq(std::integral_constant<int, 4>{}); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];

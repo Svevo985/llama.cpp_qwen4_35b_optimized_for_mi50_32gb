@@ -515,10 +515,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     } else if (table_id == MMVQ_PARAMETERS_GCN) {
         // Su MI50 wave64: per small_k (K <= 512, es. Q8_0 hc_up/down_shexp e Q5_K/Q6_K ffn_down_exps) 1 solo wave64
         // evita il secondo warp completamente inattivo e le barriere LDS; per piccoli N con K >= 2048 usa 4 warp.
-        if (ncols_dst == 1 && small_k) {
+        if (ncols_dst <= 4 && small_k) {
             return 1;
         }
-        if (ncols_dst == 1 && !small_k && halve_iters && type == GGML_TYPE_Q8_0) {
+        if (ncols_dst <= 4 && !small_k && halve_iters && type == GGML_TYPE_Q8_0) {
             return 4;
         }
         switch (ncols_dst) {
@@ -1866,7 +1866,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
         // Su MI50 GCN (wave64), abilita small_k anche quando blocks_per_row_x == blocks_per_iter_1warp
         // (es. K=512 su Q8_0 e Q6_K) per usare nwarps=1 senza secondo wave64 inattivo ne' barriere LDS.
-        bool       use    = (table_id == MMVQ_PARAMETERS_GCN && c_ncols_dst == 1)
+        bool       use    = (table_id == MMVQ_PARAMETERS_GCN && c_ncols_dst <= 4)
                             ? (blocks_per_row_x <= blocks_per_iter_1warp)
                             : (nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp);
 
@@ -1948,8 +1948,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 constexpr bool c_small_k = decltype(small_k_tag)::value;
                 // Types the table does not promote would compile a second, identical kernel.
                 constexpr bool c_promoted =
-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
+                    (calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
+                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false)) ||
+                    (calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GCN,  false, true) !=
+                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GCN,  false, false));
 
                 constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
 
@@ -1971,28 +1973,73 @@ static void mul_mat_vec_q_switch_ncols_dst(
             }
         } break;
         case 2: {
-            constexpr int c_ncols_dst = 2;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+            static constexpr int c_ncols_dst = 2;
+            const auto launch_b = [&](auto small_k_tag, auto halve_iters_tag) {
+                constexpr bool c_small_k = decltype(small_k_tag)::value;
+                constexpr bool c_promoted_gcn =
+                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GCN, false, true) !=
+                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GCN, false, false);
+                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted_gcn;
+                const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst,
+                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
+                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                    stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride, stream);
+            };
+            if (table_id == MMVQ_PARAMETERS_GCN && should_use_small_k(c_ncols_dst)) {
+                launch_b(std::true_type{},  std::false_type{});
+            } else if (table_id == MMVQ_PARAMETERS_GCN && should_halve_iters()) {
+                launch_b(std::false_type{}, std::true_type{});
+            } else {
+                launch_b(std::false_type{}, std::false_type{});
+            }
         } break;
         case 3: {
-            constexpr int c_ncols_dst = 3;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+            static constexpr int c_ncols_dst = 3;
+            const auto launch_b = [&](auto small_k_tag, auto halve_iters_tag) {
+                constexpr bool c_small_k = decltype(small_k_tag)::value;
+                constexpr bool c_promoted_gcn =
+                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GCN, false, true) !=
+                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GCN, false, false);
+                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted_gcn;
+                const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst,
+                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
+                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                    stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride, stream);
+            };
+            if (table_id == MMVQ_PARAMETERS_GCN && should_use_small_k(c_ncols_dst)) {
+                launch_b(std::true_type{},  std::false_type{});
+            } else if (table_id == MMVQ_PARAMETERS_GCN && should_halve_iters()) {
+                launch_b(std::false_type{}, std::true_type{});
+            } else {
+                launch_b(std::false_type{}, std::false_type{});
+            }
         } break;
         case 4: {
-            constexpr int c_ncols_dst = 4;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+            static constexpr int c_ncols_dst = 4;
+            const auto launch_b = [&](auto small_k_tag, auto halve_iters_tag) {
+                constexpr bool c_small_k = decltype(small_k_tag)::value;
+                constexpr bool c_promoted_gcn =
+                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GCN, false, true) !=
+                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GCN, false, false);
+                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted_gcn;
+                const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst,
+                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
+                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                    stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride, stream);
+            };
+            if (table_id == MMVQ_PARAMETERS_GCN && should_use_small_k(c_ncols_dst)) {
+                launch_b(std::true_type{},  std::false_type{});
+            } else if (table_id == MMVQ_PARAMETERS_GCN && should_halve_iters()) {
+                launch_b(std::false_type{}, std::true_type{});
+            } else {
+                launch_b(std::false_type{}, std::false_type{});
+            }
         } break;
         case 5: {
             constexpr int c_ncols_dst = 5;

@@ -628,6 +628,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
 
 #if defined(GGML_USE_HIP)
 bool ggml_cuda_flash_attn_ext_gqa_vec_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_flash_attn_ext_gqa_sparse_q8_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 #endif
 
 template <int D, ggml_type type_K, ggml_type type_V>
@@ -635,6 +636,11 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
 #if defined(GGML_USE_HIP)
     if constexpr (D == 256 && type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0) {
         if (ggml_cuda_flash_attn_ext_gqa_vec_dispatch(ctx, dst)) {
+            return;
+        }
+    }
+    if constexpr (D == 256 && type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
+        if (ggml_cuda_flash_attn_ext_gqa_sparse_q8_dispatch(ctx, dst)) {
             return;
         }
     }
