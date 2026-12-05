@@ -1172,6 +1172,230 @@ static bool ggml_cuda_should_fuse_qsa_q8_indexer(const struct ggml_cgraph * cgra
     return true;
 }
 
+
+// ============================================================================
+// Ottimizzazione D2 (MI50, 100% bit-exact FP32): fusione dei 3 pattern di
+// micro-kernel piu' frequenti di Qwen4 (~220 lanci kernel eliminati per step):
+//   A) mHC build_hc_mix (80x): SCALE -> VIEW -> UNARY(SILU) (dual output)
+//   B) MoE shared expert (40x): UNARY(SIGMOID)[1,nt] -> MUL -> ADD
+//   C) GDN alpha gate (30x): ADD -> UNARY(SOFTPLUS) -> MUL
+// ============================================================================
+
+static __global__ void k_q4_scale_view_silu_f32(
+        const float * __restrict__ src,
+        float * __restrict__ dst_scale,
+        float * __restrict__ dst_silu,
+        const float scale,
+        const int n_cols,
+        const int n_lo,
+        const int n_rows) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = n_cols * n_rows;
+    if (idx >= total) {
+        return;
+    }
+    const int row = idx / n_cols;
+    const int col = idx % n_cols;
+    const float v = src[idx] * scale;
+    dst_scale[idx] = v;
+    if (col < n_lo) {
+        dst_silu[row * n_lo + col] = ggml_cuda_op_silu_single(v);
+    }
+}
+
+static __global__ void k_q4_moe_shared_gate_mul_add_f32(
+        const float * __restrict__ moe_out,
+        const float * __restrict__ shexp,
+        const float * __restrict__ gate_in,
+        float * __restrict__ dst,
+        const int n_embd,
+        const int n_rows,
+        const int gate_ne0) {
+    const int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n_embd4 = n_embd >> 2;
+    if (idx4 >= n_embd4 * n_rows) {
+        return;
+    }
+    const int row  = idx4 / n_embd4;
+    const int col4 = idx4 % n_embd4;
+
+    const float4 m4 = ((const float4 *) moe_out)[idx4];
+    const float4 s4 = ((const float4 *) shexp)[idx4];
+    float4 o4;
+    if (gate_ne0 == 1) {
+        const float g = 1.0f / (1.0f + expf(-gate_in[row]));
+        o4 = make_float4(
+            __fadd_rn(m4.x, __fmul_rn(s4.x, g)),
+            __fadd_rn(m4.y, __fmul_rn(s4.y, g)),
+            __fadd_rn(m4.z, __fmul_rn(s4.z, g)),
+            __fadd_rn(m4.w, __fmul_rn(s4.w, g)));
+    } else {
+        const float4 g4 = ((const float4 *) gate_in)[row * n_embd4 + col4];
+        o4 = make_float4(
+            __fadd_rn(m4.x, __fmul_rn(s4.x, 1.0f / (1.0f + expf(-g4.x)))),
+            __fadd_rn(m4.y, __fmul_rn(s4.y, 1.0f / (1.0f + expf(-g4.y)))),
+            __fadd_rn(m4.z, __fmul_rn(s4.z, 1.0f / (1.0f + expf(-g4.z)))),
+            __fadd_rn(m4.w, __fmul_rn(s4.w, 1.0f / (1.0f + expf(-g4.w)))));
+    }
+    ((float4 *) dst)[idx4] = o4;
+}
+
+static __global__ void k_q4_gdn_alpha_softplus_mul_f32(
+        const float * __restrict__ alpha,
+        const float * __restrict__ dt,
+        const float * __restrict__ ssm_a,
+        float * __restrict__ dst,
+        const int ne0,
+        const int total,
+        const int dt_total,
+        const int a_total) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int c = idx % ne0;
+    const float x  = alpha[idx] + dt[(dt_total == ne0) ? c : idx];
+    const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+    dst[idx] = sp * ssm_a[(a_total == ne0) ? c : idx];
+}
+
+static bool ggml_cuda_opt_q4_micro_fusion_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_MI50_OPT_Q4_MICRO_FUSION");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+// Pattern A (80x): SCALE -> VIEW -> UNARY(SILU) con dual output {node_idx, node_idx + 2}
+static bool ggml_cuda_should_fuse_q4_scale_view_silu(const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool en_a = []() { const char * v = std::getenv("GGML_MI50_OPT_D2_A"); return v == nullptr || std::atoi(v) != 0; }();
+    if (!en_a || !ggml_cuda_opt_q4_micro_fusion_enabled()) {
+        return false;
+    }
+    std::initializer_list<enum ggml_op> ops = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx, node_idx + 2 })) {
+        return false;
+    }
+    const ggml_tensor * sc   = cgraph->nodes[node_idx];
+    const ggml_tensor * vw   = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * silu = cgraph->nodes[node_idx + 2];
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+    const ggml_tensor * src = sc->src[0];
+    if (!src || src->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // Verifica bias == 0.0f su SCALE
+    if (ggml_get_op_params_f32(sc, 1) != 0.0f) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src) || !ggml_is_contiguous(sc) || !ggml_is_contiguous(silu)) {
+        return false;
+    }
+    if (vw->view_src != sc || vw->view_offs != 0 || silu->src[0] != vw) {
+        return false;
+    }
+    if (sc->ne[2] != 1 || sc->ne[3] != 1 || vw->ne[2] != 1 || vw->ne[3] != 1 ||
+        vw->ne[1] != sc->ne[1] || vw->ne[0] > sc->ne[0] || vw->nb[1] != sc->nb[1] ||
+        silu->ne[0] != vw->ne[0] || silu->ne[1] != vw->ne[1] || silu->ne[2] != 1 || silu->ne[3] != 1) {
+        return false;
+    }
+    return true;
+}
+
+// Pattern B (40x): UNARY(SIGMOID) -> MUL -> ADD (MoE shared expert gate + residual)
+static bool ggml_cuda_should_fuse_q4_moe_shared_gate_mul_add(const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool en_b = []() { const char * v = std::getenv("GGML_MI50_OPT_D2_B"); return v == nullptr || std::atoi(v) != 0; }();
+    if (!en_b || !ggml_cuda_opt_q4_micro_fusion_enabled()) {
+        return false;
+    }
+    std::initializer_list<enum ggml_op> ops = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        return false;
+    }
+    const ggml_tensor * sig = cgraph->nodes[node_idx];
+    const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * add = cgraph->nodes[node_idx + 2];
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    const ggml_tensor * gate_in = sig->src[0];
+    const ggml_tensor * shexp   = (mul->src[0] == sig) ? mul->src[1] : ((mul->src[1] == sig) ? mul->src[0] : nullptr);
+    const ggml_tensor * moe_out = (add->src[0] == mul) ? add->src[1] : ((add->src[1] == mul) ? add->src[0] : nullptr);
+    if (!gate_in || !shexp || !moe_out) {
+        return false;
+    }
+    if (gate_in->type != GGML_TYPE_F32 || shexp->type != GGML_TYPE_F32 ||
+        moe_out->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(gate_in) || !ggml_is_contiguous(shexp) ||
+        !ggml_is_contiguous(moe_out) || !ggml_is_contiguous(add)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(shexp, moe_out) || !ggml_are_same_shape(shexp, add)) {
+        return false;
+    }
+    if (add->ne[2] != 1 || add->ne[3] != 1 || (add->ne[0] % 4) != 0) {
+        return false;
+    }
+    if (gate_in->ne[2] != 1 || gate_in->ne[3] != 1 || gate_in->ne[1] != add->ne[1]) {
+        return false;
+    }
+    if (gate_in->ne[0] != 1 && gate_in->ne[0] != add->ne[0]) {
+        return false;
+    }
+    return true;
+}
+
+// Pattern C (30x): ADD -> UNARY(SOFTPLUS) -> MUL (GDN alpha gate)
+static bool ggml_cuda_should_fuse_q4_gdn_alpha_softplus_mul(const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool en_c = []() { const char * v = std::getenv("GGML_MI50_OPT_D2_C"); return v == nullptr || std::atoi(v) != 0; }();
+    if (!en_c || !ggml_cuda_opt_q4_micro_fusion_enabled()) {
+        return false;
+    }
+    std::initializer_list<enum ggml_op> ops = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        return false;
+    }
+    const ggml_tensor * add = cgraph->nodes[node_idx];
+    const ggml_tensor * sp  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * mul = cgraph->nodes[node_idx + 2];
+    if (ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS || sp->src[0] != add) {
+        return false;
+    }
+    const ggml_tensor * alpha = add->src[0];
+    const ggml_tensor * dt    = add->src[1];
+    const ggml_tensor * ssm_a = (mul->src[0] == sp) ? mul->src[1] : ((mul->src[1] == sp) ? mul->src[0] : nullptr);
+    if (!alpha || !dt || !ssm_a) {
+        return false;
+    }
+    if (alpha->type != GGML_TYPE_F32 || dt->type != GGML_TYPE_F32 ||
+        ssm_a->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(alpha) || !ggml_is_contiguous(dt) ||
+        !ggml_is_contiguous(ssm_a) || !ggml_is_contiguous(mul)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(alpha, mul)) {
+        return false;
+    }
+    const int64_t ne0 = mul->ne[0];
+    const int64_t tot = ggml_nelements(mul);
+    const int64_t dt_n = ggml_nelements(dt);
+    const int64_t a_n  = ggml_nelements(ssm_a);
+    if ((dt_n != ne0 && dt_n != tot) || (a_n != ne0 && a_n != tot)) {
+        return false;
+    }
+    if (dt_n == ne0 && dt->ne[0] != ne0) return false;
+    if (a_n  == ne0 && ssm_a->ne[0] != ne0) return false;
+    return true;
+}
+
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -1316,6 +1540,33 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
         return false;
     }
+
+    // Catene micro-kernel D2 (Qwen4): SCALE->VIEW->SILU, SIGMOID->MUL->ADD, ADD->SOFTPLUS->MUL
+    std::initializer_list<enum ggml_op> q4_scale_view_silu_ops = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+    if (is_equal(q4_scale_view_silu_ops, ops)) {
+        if (ggml_cuda_should_fuse_q4_scale_view_silu(cgraph, node_idx)) {
+            int out_nodes[] = { node_idx, node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 2);
+        }
+        return false;
+    }
+    std::initializer_list<enum ggml_op> q4_moe_shexp_ops = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    if (is_equal(q4_moe_shexp_ops, ops)) {
+        if (ggml_cuda_should_fuse_q4_moe_shared_gate_mul_add(cgraph, node_idx)) {
+            int out_nodes[] = { node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+    std::initializer_list<enum ggml_op> q4_gdn_alpha_ops = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
+    if (is_equal(q4_gdn_alpha_ops, ops)) {
+        if (ggml_cuda_should_fuse_q4_gdn_alpha_softplus_mul(cgraph, node_idx)) {
+            int out_nodes[] = { node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
 
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
@@ -2300,6 +2551,64 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 3;
     }
 
+    // D2 Pattern A (80x): mHC SCALE -> VIEW -> UNARY(SILU)
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        const ggml_tensor * sc   = cgraph->nodes[i];
+        const ggml_tensor * silu = cgraph->nodes[i + 2];
+        const float scale = ggml_get_op_params_f32(sc, 0);
+        const int n_cols = (int) sc->ne[0];
+        const int n_rows = (int) sc->ne[1];
+        const int n_lo   = (int) silu->ne[0];
+        const int total  = n_cols * n_rows;
+        const int blk    = 256;
+        const int grd    = (total + blk - 1) / blk;
+        k_q4_scale_view_silu_f32<<<grd, blk, 0, cuda_ctx->stream()>>>(
+            (const float *) sc->src[0]->data, (float *) sc->data, (float *) silu->data,
+            scale, n_cols, n_lo, n_rows);
+        return 2;
+    }
+
+    // D2 Pattern B (40x): MoE shared expert SIGMOID -> MUL -> ADD
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { GGML_UNARY_OP_SIGMOID })) {
+        const ggml_tensor * sig     = cgraph->nodes[i];
+        const ggml_tensor * mul     = cgraph->nodes[i + 1];
+        const ggml_tensor * add     = cgraph->nodes[i + 2];
+        const ggml_tensor * gate_in = sig->src[0];
+        const ggml_tensor * shexp   = (mul->src[0] == sig) ? mul->src[1] : mul->src[0];
+        const ggml_tensor * moe_out = (add->src[0] == mul) ? add->src[1] : add->src[0];
+        const int n_embd   = (int) add->ne[0];
+        const int n_rows   = (int) add->ne[1];
+        const int gate_ne0 = (int) gate_in->ne[0];
+        const int total4   = (n_embd >> 2) * n_rows;
+        const int blk      = 256;
+        const int grd      = (total4 + blk - 1) / blk;
+        k_q4_moe_shared_gate_mul_add_f32<<<grd, blk, 0, cuda_ctx->stream()>>>(
+            (const float *) moe_out->data, (const float *) shexp->data, (const float *) gate_in->data,
+            (float *) add->data, n_embd, n_rows, gate_ne0);
+        return 2;
+    }
+
+    // D2 Pattern C (30x): GDN alpha ADD -> SOFTPLUS -> MUL
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
+        const ggml_tensor * add   = cgraph->nodes[i];
+        const ggml_tensor * sp    = cgraph->nodes[i + 1];
+        const ggml_tensor * mul   = cgraph->nodes[i + 2];
+        const ggml_tensor * alpha = add->src[0];
+        const ggml_tensor * dt    = add->src[1];
+        const ggml_tensor * ssm_a = (mul->src[0] == sp) ? mul->src[1] : mul->src[0];
+        const int ne0      = (int) mul->ne[0];
+        const int total    = (int) ggml_nelements(mul);
+        const int dt_total = (int) ggml_nelements(dt);
+        const int a_total  = (int) ggml_nelements(ssm_a);
+        const int blk      = 256;
+        const int grd      = (total + blk - 1) / blk;
+        k_q4_gdn_alpha_softplus_mul_f32<<<grd, blk, 0, cuda_ctx->stream()>>>(
+            (const float *) alpha->data, (const float *) dt->data, (const float *) ssm_a->data,
+            (float *) mul->data, ne0, total, dt_total, a_total);
+        return 2;
+    }
+
+
     // Snake activation: y = x + sin(a*x)^2 * inv_b
     // Naive 5-op decomposition emitted by frontends: mul -> sin -> sqr -> mul -> add
     if (ggml_can_fuse_subgraph(cgraph, i,
@@ -2755,6 +3064,33 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             continue;
         }
 
+        if (i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 1]->op == GGML_OP_VIEW &&
+                cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+                ggml_cuda_should_fuse_q4_scale_view_silu(cgraph, i)) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
+        if (i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 2]->op == GGML_OP_ADD &&
+                ggml_cuda_should_fuse_q4_moe_shared_gate_mul_add(cgraph, i)) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
+        if (i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_ADD &&
+                cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
+                ggml_cuda_should_fuse_q4_gdn_alpha_softplus_mul(cgraph, i)) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

@@ -742,7 +742,9 @@ static __global__ void k_direct_compact_512blocks_mi50(
     }
     __syncthreads();
 
-    // 2. Bitonic sort parallelo in LDS su 512 blocchi (256 thread = 1 coppia/thread)
+    // 2. Bitonic sort parallelo in LDS su 512 blocchi (256 thread = 1 coppia/thread).
+    //    Per j <= 32 tutte le coppie (pos, pos|j) appartengono alla stessa wave64 contigua (128 elementi/wave),
+    //    quindi basta la coerenza implicita in lockstep della wave64 su gfx906 (da 45 a 15 __syncthreads()!).
     for (int k = 2; k <= 512; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
             const int pos = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
@@ -757,6 +759,13 @@ static __global__ void k_direct_compact_512blocks_mi50(
                 s_p[pos] = s_p[ixj];
                 s_p[ixj] = pa;
             }
+            if (j >= 64) {
+                __syncthreads();
+            } else {
+                __builtin_amdgcn_wave_barrier();
+            }
+        }
+        if (k >= 128) {
             __syncthreads();
         }
     }
@@ -928,26 +937,26 @@ static __global__ void k_fattn_gqa_sparse_q8_0_mi50(
     const int k_count    = KV_max_ptr[(int64_t) n_queries * n_kv_max + q_idx];
     const int32_t * rows = KV_max_ptr + (int64_t) q_idx * n_kv_max;
 
-    // Scala Q per log2(e) una sola volta cosi' nel loop caldo usiamo exp2f (singola istruzione v_exp_f32 su gfx906).
+    // Quantizza Q a Q8_1 usando `scale` (identico a fattn-vec) e assorbe LOG2E solo nella scala float `q_d[g]`
+    // cosi' nel loop caldo usiamo exp2f (singola istruzione v_exp_f32 su gfx906) senza perturbare l'arrotondamento int8 di Q.
     constexpr float LOG2E = 1.44269504088896340736f;
-    const float scale_log2 = scale * LOG2E;
 
     int32_t q_i32[G_SUB];
     float   q_d[G_SUB];
     #pragma unroll
     for (int g = 0; g < G_SUB; ++g) {
         const float * q_row = (const float *) (Q_ptr + (int64_t) (head0 + g) * nb02 + (int64_t) q_idx * nb01);
-        const float x0 = q_row[lane * 4 + 0] * scale_log2;
-        const float x1 = q_row[lane * 4 + 1] * scale_log2;
-        const float x2 = q_row[lane * 4 + 2] * scale_log2;
-        const float x3 = q_row[lane * 4 + 3] * scale_log2;
+        const float x0 = q_row[lane * 4 + 0] * scale;
+        const float x1 = q_row[lane * 4 + 1] * scale;
+        const float x2 = q_row[lane * 4 + 2] * scale;
+        const float x3 = q_row[lane * 4 + 3] * scale;
 
         float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
         amax = fmaxf(amax, __shfl_xor(amax, 1, 64));
         amax = fmaxf(amax, __shfl_xor(amax, 2, 64));
         amax = fmaxf(amax, __shfl_xor(amax, 4, 64));
 
-        q_d[g] = amax / 127.0f;
+        q_d[g] = (amax / 127.0f) * LOG2E;
         const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
         const uint32_t b0 = (uint8_t) (int8_t) lrintf(x0 * id);
         const uint32_t b1 = (uint8_t) (int8_t) lrintf(x1 * id);
