@@ -1,4 +1,4 @@
-# llama.cpp Qwen4-35B-A3B Ottimizzato per AMD Radeon Instinct MI50 32GB (`gfx906`)
+# llama.cpp Qwen4-35B-A3B Ottimizzato per AMD Radeon Instinct MI50 32GB (`gfx906`) , from 45.47t/s -> 75.26t/s in decode
 
 Fork di produzione di [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (con supporto Qwen4 PR #33626 e base `gfx906` `ornith-mi50`) ottimizzato a livello di kernel HIP/CUDA per massimizzare il throughput di **`Qwen4-35B-A3B-UD-Q4_K_XL`** fino a **204.800 token di contesto** su singola GPU **AMD Radeon Instinct MI50 32GB HBM2 (`gfx906`, 60 CU)** con **zero perdita di accuratezza o lucidità**.
 
