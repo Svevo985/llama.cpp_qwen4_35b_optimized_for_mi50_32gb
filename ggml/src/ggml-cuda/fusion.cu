@@ -1241,23 +1241,103 @@ static __global__ void k_q4_moe_shared_gate_mul_add_f32(
 }
 
 static __global__ void k_q4_gdn_alpha_softplus_mul_f32(
-        const float * __restrict__ alpha,
+        const char  * __restrict__ alpha_ptr,
         const float * __restrict__ dt,
         const float * __restrict__ ssm_a,
         float * __restrict__ dst,
         const int ne0,
         const int total,
+        const size_t alpha_nb1,
         const int dt_total,
         const int a_total) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) {
         return;
     }
-    const int c = idx % ne0;
-    const float x  = alpha[idx] + dt[(dt_total == ne0) ? c : idx];
+    const int row = idx / ne0;
+    const int c   = idx % ne0;
+    const float a_val = *((const float *)(alpha_ptr + (size_t)row * alpha_nb1) + c);
+    const float x  = a_val + dt[(dt_total == ne0) ? c : idx];
     const float sp = (x > 20.0f) ? x : log1pf(expf(x));
     dst[idx] = sp * ssm_a[(a_total == ne0) ? c : idx];
 }
+
+// Controlla se due tensori condividono intervalli di memoria (usato per verificare la sicurezza in-place).
+static bool ggml_cuda_q4_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
+// E3 Pattern D (39x): PLE gate 7-op su [1, 4, nt] (12 float):
+//   SCALE -> UNARY(SGN) -> UNARY(ABS) -> CLAMP -> SQRT -> MUL -> UNARY(SIGMOID)
+// Elimina 39 * 6 = 234 lanci kernel/step con semantica IEEE-754 100% bit-exact.
+static __global__ void k_q4_ple_gate_7op_f32(
+        const float * __restrict__ src,
+        float * __restrict__ dst,
+        const float scale,
+        const float clamp_min,
+        const float clamp_max,
+        const int total) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const float x   = src[idx] * scale;
+    const float sgn = (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+    const float mag = sqrtf(fminf(fmaxf(fabsf(x), clamp_min), clamp_max));
+    dst[idx] = 1.0f / (1.0f + expf(-(sgn * mag)));
+}
+
+// E3 Pattern E (40x: 30x GDN + 10x QSA): UNARY(SIGMOID su VIEW strided) -> MUL(other, sig)
+// Elimina 40 lanci kernel e 40 roundtrip F32 [128, 32, nt] / [4096, nt] per step.
+static __global__ void k_q4_strided_sigmoid_mul_f32(
+        const char  * __restrict__ gate_ptr,
+        const float * __restrict__ other,
+        float       * __restrict__ dst,
+        const int ne0, const int ne1, const int ne2,
+        const size_t g_nb1, const size_t g_nb2) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = ne0 * ne1 * ne2;
+    if (idx >= total) {
+        return;
+    }
+    const int i0  = idx % ne0;
+    const int rem = idx / ne0;
+    const int i1  = rem % ne1;
+    const int i2  = rem / ne1;
+    const float g = *((const float *)(gate_ptr + (size_t)i2 * g_nb2 + (size_t)i1 * g_nb1) + i0);
+    const float s = 1.0f / (1.0f + expf(-g));
+    dst[idx] = __fmul_rn(other[idx], s);
+}
+
+// E3 Pattern F (39x): 3-way residual ADD(ADD(a, b), c) vettorizzato float4 con ordine IEEE-754 esatto (a+b)+c.
+static __global__ void k_q4_add3_f32(
+        const float * __restrict__ a,
+        const float * __restrict__ b,
+        const float * __restrict__ c,
+        float       * __restrict__ dst,
+        const int total4) {
+    const int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx4 >= total4) {
+        return;
+    }
+    const float4 a4 = ((const float4 *) a)[idx4];
+    const float4 b4 = ((const float4 *) b)[idx4];
+    const float4 c4 = ((const float4 *) c)[idx4];
+    float4 o4;
+    o4.x = __fadd_rn(__fadd_rn(a4.x, b4.x), c4.x);
+    o4.y = __fadd_rn(__fadd_rn(a4.y, b4.y), c4.y);
+    o4.z = __fadd_rn(__fadd_rn(a4.z, b4.z), c4.z);
+    o4.w = __fadd_rn(__fadd_rn(a4.w, b4.w), c4.w);
+    ((float4 *) dst)[idx4] = o4;
+}
+
 
 static bool ggml_cuda_opt_q4_micro_fusion_enabled() {
     static const bool enabled = []() {
@@ -1376,8 +1456,10 @@ static bool ggml_cuda_should_fuse_q4_gdn_alpha_softplus_mul(const struct ggml_cg
         ssm_a->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
         return false;
     }
-    if (!ggml_is_contiguous(alpha) || !ggml_is_contiguous(dt) ||
-        !ggml_is_contiguous(ssm_a) || !ggml_is_contiguous(mul)) {
+    // alpha e' una GGML_OP_VIEW strided su beta_alpha_cat ([32, nt, 1], nb0==4, nb1==256):
+    // supportiamo l'accesso strided su dim 1 senza richiedere contiguita' di alpha!
+    if (alpha->nb[0] != sizeof(float) || alpha->ne[2] != 1 || alpha->ne[3] != 1 ||
+        !ggml_is_contiguous(dt) || !ggml_is_contiguous(ssm_a) || !ggml_is_contiguous(mul)) {
         return false;
     }
     if (!ggml_are_same_shape(alpha, mul)) {
@@ -1395,6 +1477,119 @@ static bool ggml_cuda_should_fuse_q4_gdn_alpha_softplus_mul(const struct ggml_cg
     return true;
 }
 
+
+
+// E3 Pattern D (39x): PLE gate 7-op: SCALE -> SGN -> ABS -> CLAMP -> SQRT -> MUL -> SIGMOID
+static bool ggml_cuda_should_fuse_q4_ple_gate_7op(const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool en_d = []() { const char * v = std::getenv("GGML_MI50_OPT_D2_D"); return v == nullptr || std::atoi(v) != 0; }();
+    if (!en_d || !ggml_cuda_opt_q4_micro_fusion_enabled()) {
+        return false;
+    }
+    std::initializer_list<enum ggml_op> ops = {
+        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_CLAMP, GGML_OP_SQRT, GGML_OP_MUL, GGML_OP_UNARY
+    };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 6 })) {
+        return false;
+    }
+    const ggml_tensor * sc    = cgraph->nodes[node_idx + 0];
+    const ggml_tensor * sgn   = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * ab    = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * cl    = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * sq    = cgraph->nodes[node_idx + 4];
+    const ggml_tensor * mul   = cgraph->nodes[node_idx + 5];
+    const ggml_tensor * sig   = cgraph->nodes[node_idx + 6];
+    if (ggml_get_unary_op(sgn) != GGML_UNARY_OP_SGN ||
+        ggml_get_unary_op(ab)  != GGML_UNARY_OP_ABS ||
+        ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(sc, 1) != 0.0f) {
+        return false;
+    }
+    if (sgn->src[0] != sc || ab->src[0] != sc || cl->src[0] != ab || sq->src[0] != cl || sig->src[0] != mul) {
+        return false;
+    }
+    if (!((mul->src[0] == sgn && mul->src[1] == sq) || (mul->src[0] == sq && mul->src[1] == sgn))) {
+        return false;
+    }
+    const ggml_tensor * src = sc->src[0];
+    if (!src || src->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src) || !ggml_is_contiguous(sig) || !ggml_are_same_shape(src, sig)) {
+        return false;
+    }
+    return true;
+}
+
+// E3 Pattern E (40x): UNARY(SIGMOID su VIEW strided) -> MUL(other, sig)
+static bool ggml_cuda_should_fuse_q4_strided_sigmoid_mul(const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool en_e = []() { const char * v = std::getenv("GGML_MI50_OPT_D2_E"); return v == nullptr || std::atoi(v) != 0; }();
+    if (!en_e || !ggml_cuda_opt_q4_micro_fusion_enabled()) {
+        return false;
+    }
+    std::initializer_list<enum ggml_op> ops = { GGML_OP_UNARY, GGML_OP_MUL };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 1 })) {
+        return false;
+    }
+    const ggml_tensor * sig = cgraph->nodes[node_idx];
+    const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    const ggml_tensor * gate  = sig->src[0];
+    const ggml_tensor * other = (mul->src[0] == sig) ? mul->src[1] : ((mul->src[1] == sig) ? mul->src[0] : nullptr);
+    if (!gate || !other) {
+        return false;
+    }
+    if (gate->type != GGML_TYPE_F32 || other->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // Solo quando gate NON e' contiguo (altrimenti ci pensa gia' ggml_cuda_op_unary_mul)
+    if (ggml_is_contiguous(gate) || gate->nb[0] != sizeof(float) || gate->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(other) || !ggml_is_contiguous(mul)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(gate, other) || !ggml_are_same_shape(other, mul)) {
+        return false;
+    }
+    return true;
+}
+
+// E3 Pattern F (39x): 3-way residual ADD(ADD(a, b), c) contiguo F32 multiplo di 4
+static bool ggml_cuda_should_fuse_q4_add3(const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool en_f = []() { const char * v = std::getenv("GGML_MI50_OPT_D2_F"); return v == nullptr || std::atoi(v) != 0; }();
+    if (!en_f || !ggml_cuda_opt_q4_micro_fusion_enabled()) {
+        return false;
+    }
+    std::initializer_list<enum ggml_op> ops = { GGML_OP_ADD, GGML_OP_ADD };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 1 })) {
+        return false;
+    }
+    const ggml_tensor * add1 = cgraph->nodes[node_idx];
+    const ggml_tensor * add2 = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * a = add1->src[0];
+    const ggml_tensor * b = add1->src[1];
+    const ggml_tensor * c = (add2->src[0] == add1) ? add2->src[1] : ((add2->src[1] == add1) ? add2->src[0] : nullptr);
+    if (!a || !b || !c) {
+        return false;
+    }
+    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || c->type != GGML_TYPE_F32 || add2->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(c) || !ggml_is_contiguous(add2)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(a, b) || !ggml_are_same_shape(a, c) || !ggml_are_same_shape(a, add2)) {
+        return false;
+    }
+    if ((ggml_nelements(add2) % 4) != 0) {
+        return false;
+    }
+    return true;
+}
 
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
@@ -1553,16 +1748,46 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     std::initializer_list<enum ggml_op> q4_moe_shexp_ops = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
     if (is_equal(q4_moe_shexp_ops, ops)) {
         if (ggml_cuda_should_fuse_q4_moe_shared_gate_mul_add(cgraph, node_idx)) {
-            int out_nodes[] = { node_idx + 2 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+            const ggml_tensor * sig     = cgraph->nodes[node_idx];
+            const ggml_tensor * mul     = cgraph->nodes[node_idx + 1];
+            const ggml_tensor * add     = cgraph->nodes[node_idx + 2];
+            const ggml_tensor * gate_in = sig->src[0];
+            const ggml_tensor * shexp   = (mul->src[0] == sig) ? mul->src[1] : mul->src[0];
+            const ggml_tensor * moe_out = (add->src[0] == mul) ? add->src[1] : add->src[0];
+            // Elementwise in-place (add->data == moe_out->data o shexp->data) e' race-free; vieta solo overlap con gate_in!
+            if (ggml_cuda_q4_tensors_overlap(add, gate_in)) {
+                return false;
+            }
+            if (((uintptr_t) moe_out->data % 16) != 0 || ((uintptr_t) shexp->data % 16) != 0 || ((uintptr_t) add->data % 16) != 0) {
+                return false;
+            }
+            return true;
         }
         return false;
     }
     std::initializer_list<enum ggml_op> q4_gdn_alpha_ops = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
     if (is_equal(q4_gdn_alpha_ops, ops)) {
         if (ggml_cuda_should_fuse_q4_gdn_alpha_softplus_mul(cgraph, node_idx)) {
-            int out_nodes[] = { node_idx + 2 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+            const ggml_tensor * add   = cgraph->nodes[node_idx];
+            const ggml_tensor * sp    = cgraph->nodes[node_idx + 1];
+            const ggml_tensor * mul   = cgraph->nodes[node_idx + 2];
+            const ggml_tensor * dt    = add->src[1];
+            const ggml_tensor * ssm_a = (mul->src[0] == sp) ? mul->src[1] : mul->src[0];
+            // Non deve sovrapporsi ai vettori broadcast dt o ssm_a ne' al buffer di alpha strided
+            if (ggml_cuda_q4_tensors_overlap(mul, dt) || ggml_cuda_q4_tensors_overlap(mul, ssm_a) || ggml_cuda_q4_tensors_overlap(mul, add->src[0])) {
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+    std::initializer_list<enum ggml_op> q4_ple_gate_7op_ops = {
+        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_CLAMP, GGML_OP_SQRT, GGML_OP_MUL, GGML_OP_UNARY
+    };
+    if (is_equal(q4_ple_gate_7op_ops, ops)) {
+        if (ggml_cuda_should_fuse_q4_ple_gate_7op(cgraph, node_idx)) {
+            // Elementwise 1-to-1 su [1, 4, nt]: sicuro anche in-place (sig->data == src->data)!
+            return true;
         }
         return false;
     }
@@ -2603,9 +2828,72 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         const int blk      = 256;
         const int grd      = (total + blk - 1) / blk;
         k_q4_gdn_alpha_softplus_mul_f32<<<grd, blk, 0, cuda_ctx->stream()>>>(
-            (const float *) alpha->data, (const float *) dt->data, (const float *) ssm_a->data,
-            (float *) mul->data, ne0, total, dt_total, a_total);
+            (const char *) alpha->data, (const float *) dt->data, (const float *) ssm_a->data,
+            (float *) mul->data, ne0, total, alpha->nb[1], dt_total, a_total);
         return 2;
+    }
+
+    // E3 Pattern D (39x): PLE gate 7-op (SCALE -> SGN -> ABS -> CLAMP -> SQRT -> MUL -> SIGMOID)
+    if (ggml_cuda_can_fuse(cgraph, i,
+            { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_CLAMP, GGML_OP_SQRT, GGML_OP_MUL, GGML_OP_UNARY },
+            { GGML_UNARY_OP_SGN, GGML_UNARY_OP_ABS, GGML_UNARY_OP_SIGMOID })) {
+        const ggml_tensor * sc  = cgraph->nodes[i + 0];
+        const ggml_tensor * cl  = cgraph->nodes[i + 3];
+        const ggml_tensor * sig = cgraph->nodes[i + 6];
+        const float scale     = ggml_get_op_params_f32(sc, 0);
+        const float clamp_min = ggml_get_op_params_f32(cl, 0);
+        const float clamp_max = ggml_get_op_params_f32(cl, 1);
+        const int total = (int) ggml_nelements(sig);
+        const int blk   = 64;
+        const int grd   = (total + blk - 1) / blk;
+        k_q4_ple_gate_7op_f32<<<grd, blk, 0, cuda_ctx->stream()>>>(
+            (const float *) sc->src[0]->data, (float *) sig->data, scale, clamp_min, clamp_max, total);
+        return 6;
+    }
+
+    // E3 Pattern E (40x): UNARY(SIGMOID su VIEW strided) -> MUL(other, sig)
+    if (i + 1 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_UNARY &&
+            cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+            ggml_cuda_should_fuse_q4_strided_sigmoid_mul(cgraph, i)) {
+        const ggml_tensor * sig   = cgraph->nodes[i];
+        const ggml_tensor * mul   = cgraph->nodes[i + 1];
+        const ggml_tensor * gate  = sig->src[0];
+        const ggml_tensor * other = (mul->src[0] == sig) ? mul->src[1] : mul->src[0];
+        if (!ggml_cuda_q4_tensors_overlap(mul, gate)) {
+            const int ne0 = (int) mul->ne[0];
+            const int ne1 = (int) mul->ne[1];
+            const int ne2 = (int) mul->ne[2];
+            const int total = ne0 * ne1 * ne2;
+            const int blk = 256;
+            const int grd = (total + blk - 1) / blk;
+            k_q4_strided_sigmoid_mul_f32<<<grd, blk, 0, cuda_ctx->stream()>>>(
+                (const char *) gate->data, (const float *) other->data, (float *) mul->data,
+                ne0, ne1, ne2, gate->nb[1], gate->nb[2]);
+            return 1;
+        }
+    }
+
+    // E3 Pattern F (39x): 3-way residual ADD(ADD(a, b), c)
+    if (i + 1 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_ADD &&
+            cgraph->nodes[i + 1]->op == GGML_OP_ADD &&
+            ggml_cuda_should_fuse_q4_add3(cgraph, i)) {
+        const ggml_tensor * add1 = cgraph->nodes[i];
+        const ggml_tensor * add2 = cgraph->nodes[i + 1];
+        const ggml_tensor * a = add1->src[0];
+        const ggml_tensor * b = add1->src[1];
+        const ggml_tensor * c = (add2->src[0] == add1) ? add2->src[1] : add2->src[0];
+        if (((uintptr_t) a->data % 16) == 0 && ((uintptr_t) b->data % 16) == 0 &&
+            ((uintptr_t) c->data % 16) == 0 && ((uintptr_t) add2->data % 16) == 0) {
+            const int total4 = (int) (ggml_nelements(add2) >> 2);
+            const int blk = 256;
+            const int grd = (total4 + blk - 1) / blk;
+            k_q4_add3_f32<<<grd, blk, 0, cuda_ctx->stream()>>>(
+                (const float *) a->data, (const float *) b->data, (const float *) c->data,
+                (float *) add2->data, total4);
+            return 1;
+        }
     }
 
 
@@ -3089,6 +3377,30 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 ggml_cuda_should_fuse_q4_gdn_alpha_softplus_mul(cgraph, i)) {
             add_alloc_deps(i, i + 2);
             i += 2;
+            continue;
+        }
+        if (i + 6 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 6]->op == GGML_OP_UNARY &&
+                ggml_cuda_should_fuse_q4_ple_gate_7op(cgraph, i)) {
+            add_alloc_deps(i, i + 6);
+            i += 6;
+            continue;
+        }
+        if (i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                ggml_cuda_should_fuse_q4_strided_sigmoid_mul(cgraph, i)) {
+            add_alloc_deps(i, i + 1);
+            i += 1;
+            continue;
+        }
+        if (i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_ADD &&
+                cgraph->nodes[i + 1]->op == GGML_OP_ADD &&
+                ggml_cuda_should_fuse_q4_add3(cgraph, i)) {
+            add_alloc_deps(i, i + 1);
+            i += 1;
             continue;
         }
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
