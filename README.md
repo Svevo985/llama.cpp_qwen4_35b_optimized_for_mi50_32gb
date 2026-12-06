@@ -1,6 +1,6 @@
 # llama.cpp Qwen4-35B-A3B Ottimizzato per AMD Radeon Instinct MI50 32GB (`gfx906`)
 
-Fork di produzione di [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (con supporto Qwen4 PR #33626 e base `gfx906` `ornith-mi50`) ottimizzato a livello di kernel HIP/CUDA per massimizzare il throughput di **`Qwen4-35B-A3B-UD-Q4_K_XL`** fino a **204.800 token di contesto** su singola GPU **AMD Radeon Instinct MI50 32GB HBM2 (`gfx906`, 60 CU)** con **zero perdita di accuratezza o luciditÃ **.
+Fork di produzione di [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (con supporto Qwen4 PR #33626 e base `gfx906` `ornith-mi50`) ottimizzato a livello di kernel HIP/CUDA per massimizzare il throughput di **`Qwen4-35B-A3B-UD-Q4_K_XL`** fino a **204.800 token di contesto** su singola GPU **AMD Radeon Instinct MI50 32GB HBM2 (`gfx906`, 60 CU)** con **zero perdita di accuratezza o lucidità**.
 
 ---
 
@@ -16,14 +16,14 @@ Tutte le misure sono eseguite con configurazione ad **alta precisione invariata*
 
 | Fase | Ottimizzazione | Mediana Decode | Incremento |
 | :--- | :--- | :---: | :---: |
-| **Baseline iniziale** | `llama.cpp` + Qwen4 PR #33626 + `ornith-mi50` | **`43.49 t/s`** | â€” |
-| **Fase B (`B1â€“B5v2`)** | `fattn-vec` sparse MTP (`Q->ne[1]<=4`), `B4` fast `gather_pooled`/indexer/top-k, `B3v2` mHC `2*sigmoid` & `gated_rms_norm`, `B5v2` wave64 small-K `mmvq`/`moe` + fast `draft-mtp` | **`60.47 t/s`** | **`+16.98 t/s` (`+39.0%`)** |
+| **Baseline iniziale** | `llama.cpp` + Qwen4 PR #33626 + `ornith-mi50` | **`43.49 t/s`** | — |
+| **Fase B (`B1–B5v2`)** | `fattn-vec` sparse MTP (`Q->ne[1]<=4`), `B4` fast `gather_pooled`/indexer/top-k, `B3v2` mHC `2*sigmoid` & `gated_rms_norm`, `B5v2` wave64 small-K `mmvq`/`moe` + fast `draft-mtp` | **`60.47 t/s`** | **`+16.98 t/s` (`+39.0%`)** |
 
 ### Progressione a 200k Contesto (`--ctx-size 204800`, `199.033` token reali)
 
 | Fase | Ottimizzazione | Mediana 200k | Run 1 / Picco / Floor | Sampling (`T=1.0, top_k=20`) | Prompt Processing | Ciclo GPU (`ms/cycle`) | Accuratezza (`C0` golden) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`C0` Baseline (no MTP)** | Senza speculative decoding | `45.47 t/s` | â€” | â€” | `~740 t/s` | â€” | Golden ref |
+| **`C0` Baseline (no MTP)** | Senza speculative decoding | `45.47 t/s` | — | — | `~740 t/s` | — | Golden ref |
 | **`C3` Baseline MTP** | `draft-mtp n_max=2` su base `B5v2` | `63.11 t/s` | `63.11 / 64.99 / 56.18` | `46.70 t/s` | `~740 t/s` | `38.60 ms` | PASS |
 | **`+ D1`** | Multi-CU Radix Top-K (60 CU, HIP-Graph-safe) | `67.11 t/s` | `67.11 / 81.35 / 64.32` | `49.82 t/s` | `743.19 t/s` | `36.13 ms` (`-2.47 ms`) | **PASS (`444/444`)** |
 | **`+ C2C3 + C1v2 + D3`** | Direct Top-K Compact + GQA-4 Sparse `Q8_0` FA + Q8 Indirect Indexer + Batched MMVQ | `69.97 t/s` | `71.82 / 71.82 / 66.58` | `52.60 t/s` | `739.55 t/s` | `33.74 ms` (`-2.39 ms`) | **PASS** |
@@ -34,66 +34,66 @@ Tutte le misure sono eseguite con configurazione ad **alta precisione invariata*
 
 Test eseguito via `/v1/chat/completions` caricando **27 file sorgenti C++/HIP reali** del repository (`193.756` token unici, zero testo ripetuto) con **3 aghi tecnici iniettati al 10%, 50% e 90%** del contesto:
 
-| Task Reale (~194.000 token di contesto) | Temp | Token Generati | VelocitÃ  Reale Sostenuta | Draft MTP (`mean_len`) | Ciclo GPU | Verifica Oggettiva |
+| Task Reale (~194.000 token di contesto) | Temp | Token Generati | Velocità Reale Sostenuta | Draft MTP (`mean_len`) | Ciclo GPU | Verifica Oggettiva |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **T1 â€” Multi-Needle (20k/100k/180k) + Calcolo + C++20 Bugfix** | `0.2` | `2.455` tok (`33.75s`) | **`72.71 t/s`** | `72.8%` (`2.46`) | `33.78 ms` | **5/5 aghi & bug trovati** (`17`, `21750`, `30000`, shift UB, `attempt<0`) + **compilato & eseguito `g++ -std=c++20`: `CPP_TESTS_PASSED`** |
-| **T2 â€” `ThreadSafeTTLLRUCache` O(1) Python da zero (no `OrderedDict`, `RLock`, 4 thread)** | `0.2` | `3.695` tok (`50.71s`) | **`72.85 t/s`** | `73.5%` (`2.47`) | `33.89 ms` | **Eseguito con `python3`: `ALL_TESTS_PASSED` (`rc=0`)** su eviction LRU, refresh `get`, fake-clock TTL, `capacity=1`, stress 4 thread |
-| **T3 â€” Analisi Architetturale in Italiano su `fattn-gqa-vec.cuh` (MI50 `gfx906`)** | `0.6` | `3.000` tok (`49.50s`) | **`60.58 t/s`** | `52.3%` (`2.05`) | `33.77 ms` | **4/4 check tecnici PASS** (`wave64`, `60 CU`, `SPLIT_K=15`, `LOG2E/exp2`, `__ballot`/`__popcll`) |
+| **T1 — Multi-Needle (20k/100k/180k) + Calcolo + C++20 Bugfix** | `0.2` | `2.455` tok (`33.75s`) | **`72.71 t/s`** | `72.8%` (`2.46`) | `33.78 ms` | **5/5 aghi & bug trovati** (`17`, `21750`, `30000`, shift UB, `attempt<0`) + **compilato & eseguito `g++ -std=c++20`: `CPP_TESTS_PASSED`** |
+| **T2 — `ThreadSafeTTLLRUCache` O(1) Python da zero (no `OrderedDict`, `RLock`, 4 thread)** | `0.2` | `3.695` tok (`50.71s`) | **`72.85 t/s`** | `73.5%` (`2.47`) | `33.89 ms` | **Eseguito con `python3`: `ALL_TESTS_PASSED` (`rc=0`)** su eviction LRU, refresh `get`, fake-clock TTL, `capacity=1`, stress 4 thread |
+| **T3 — Analisi Architetturale in Italiano su `fattn-gqa-vec.cuh` (MI50 `gfx906`)** | `0.6` | `3.000` tok (`49.50s`) | **`60.58 t/s`** | `52.3%` (`2.05`) | `33.77 ms` | **4/4 check tecnici PASS** (`wave64`, `60 CU`, `SPLIT_K=15`, `LOG2E/exp2`, `__ballot`/`__popcll`) |
 
 - **Prompt Processing su 193.946 token reali**: `735.69 t/s` (`263.6 s`)
-- **Telemetria MI50 sotto carico continuo**: VRAM `31.20 / 34.34 GB`, temperature `66Â°C` edge / `72Â°C` junction / `66Â°C` HBM2 â€” **zero throttling termico**.
+- **Telemetria MI50 sotto carico continuo**: VRAM `31.20 / 34.34 GB`, temperature `66°C` edge / `72°C` junction / `66°C` HBM2 — **zero throttling termico**.
 
 ---
 
 ## Cosa Abbiamo Fatto per Arrivarci (Architettura delle Ottimizzazioni)
 
-Ogni singola ottimizzazione Ã¨ **matematicamente equivalente (bit-exact / IEEE-754)** e compatibile con **HIP Graph**:
+Ogni singola ottimizzazione è **matematicamente equivalente (bit-exact / IEEE-754)** e compatibile con **HIP Graph**:
 
-1. **Fase B (`B1â€“B5v2`) â€” Fondamenta MI50 `gfx906` (`43.49 â†’ 60.47 t/s` @ 125k)**:
+1. **Fase B (`B1–B5v2`) — Fondamenta MI50 `gfx906` (`43.49 → 60.47 t/s` @ 125k)**:
    - **`fattn-vec` sparse multi-query (`Q->ne[1] <= 4`)**: abilita la FlashAttention vettoriale sparsa anche nel verify MTP (`ne1=3`).
    - **`B4`**: kernel dedicato per `gather_pooled`, parallelizzazione del `lightning-indexer` su `N_Q` e `top-k` single-block veloce.
    - **`B3v2`**: fusione vettorizzata `2*sigmoid` su `mHC` (`DSV4_HC_POST`) e `gated_rms_norm` strided per GDN.
    - **`B5v2`**: tuning `MMVQ` wave64 per `small_k` (`nwarps=1`, eliminazione secondo warp inattivo e barriere LDS) + `draft-mtp` con graph lock & persistenza HIP Graph.
 
-2. **`D1` â€” Multi-CU Radix Top-K HIP-Graph-Safe (`top-k.cu`, `+4.00 t/s` @ 200k)**:
+2. **`D1` — Multi-CU Radix Top-K HIP-Graph-Safe (`top-k.cu`, `+4.00 t/s` @ 200k)**:
    - Sostituisce il singolo blocco su 1 CU per i vettori QSA lunghi (`ncols >= 4096 && k >= 64`, lasciando invariato il router MoE `256 -> 8`) con una pipeline 4-kernel su tutte le **60 CU** (istogramma 11-bit + filtro + refine 21-bit + tie-breaker deterministico 6-bit su indice di colonna minore) usando buffer `static __device__` BSS (zero `cudaMalloc`/`cudaMemset`).
-   - Riduce `TOP_K` sui 10 layer QSA da **`3.14 ms â†’ 0.80 ms`**.
+   - Riduce `TOP_K` sui 10 layer QSA da **`3.14 ms → 0.80 ms`**.
 
-3. **`C2C3` â€” Direct Top-K Compact + GQA-4 Sparse `Q8_0` FlashAttention (`fattn-gqa-vec.cuh`, `fattn-vec.cuh`, `fattn.cuh`, `fusion.cu`, `ggml-cuda.cu`)**:
-   - **Eliminazione roundtrip maschera F16 (`28.7 MB/step`)**: svolge il wrapper `GGML_OP_RESHAPE`, salta `FILL(keep=0)` e `TOP_K_MASK` quando l'unico consumer Ã¨ `FLASH_ATTN_EXT`, mantiene vivi `top_k`/`score`/`blocks`/`extra` in `ggml_gallocr` (`add_alloc_dep`) e compatta direttamente i `<= 512` blocchi in LDS con bitonic sort **wave64 lockstep** (`45 â†’ 15` barriere `__syncthreads()`).
+3. **`C2C3` — Direct Top-K Compact + GQA-4 Sparse `Q8_0` FlashAttention (`fattn-gqa-vec.cuh`, `fattn-vec.cuh`, `fattn.cuh`, `fusion.cu`, `ggml-cuda.cu`)**:
+   - **Eliminazione roundtrip maschera F16 (`28.7 MB/step`)**: svolge il wrapper `GGML_OP_RESHAPE`, salta `FILL(keep=0)` e `TOP_K_MASK` quando l'unico consumer è `FLASH_ATTN_EXT`, mantiene vivi `top_k`/`score`/`blocks`/`extra` in `ggml_gallocr` (`add_alloc_dep`) e compatta direttamente i `<= 512` blocchi in LDS con bitonic sort **wave64 lockstep** (`45 → 15` barriere `__syncthreads()`).
    - **Kernel GQA-4 Sparse `Q8_0/Q8_0` (`D=256, SPLIT_K=15`)**: elabora 4 teste Q per blocco leggendo ogni riga `K`/`V` una sola volta per 4 teste con `__builtin_amdgcn_sdot4` e `exp2f` hardware (`v_exp_f32`, con `LOG2E` assorbito su `q_d[g]` dopo la quantizzazione `Q8_1`). `SPLIT_K=15` genera `60/120/180/240` blocchi per `n_queries=1..4` (multiplo esatto delle 60 CU della MI50).
-   - Riduce `FLASH_ATTN_EXT` + `TOP_K_MASK` da **`~2.93 ms â†’ 1.22 ms`**.
+   - Riduce `FLASH_ATTN_EXT` + `TOP_K_MASK` da **`~2.93 ms → 1.22 ms`**.
 
-4. **`C1_v2` â€” Zero-Copy `Q8_0` Indirect Lightning Indexer (`lightning-indexer.cu`, `fusion.cu`)**:
-   - Fonde `GET_ROWS(Q8_0) â†’ RESHAPE â†’ FILL(weights) â†’ LIGHTNING_INDEXER` eliminando le 10 `GET_ROWS` da 50k blocchi per step (`0 / 268.800` diff verificato live su GPU, `-0.53 ms/ciclo`).
+4. **`C1_v2` — Zero-Copy `Q8_0` Indirect Lightning Indexer (`lightning-indexer.cu`, `fusion.cu`)**:
+   - Fonde `GET_ROWS(Q8_0) → RESHAPE → FILL(weights) → LIGHTNING_INDEXER` eliminando le 10 `GET_ROWS` da 50k blocchi per step (`0 / 268.800` diff verificato live su GPU, `-0.53 ms/ciclo`).
 
-5. **`D3` â€” Batched MMVQ `gfx906` (`mmvq.cu`)**:
+5. **`D3` — Batched MMVQ `gfx906` (`mmvq.cu`)**:
    - Estende `small_k` (`nwarps=1`) e `halve_iters` (`nwarps=4` su `Q8_0` small-N large-K) da `ncols_dst == 1` a `ncols_dst = 2..4` per accelerare il percorso `verify` MTP (`ne1=3`).
 
-6. **`E1 + E2 + E3` â€” Qwen4 Mega-Fusion Bit-Exact (`fusion.cu`, `fattn-gqa-vec.cuh`)**:
+6. **`E1 + E2 + E3` — Qwen4 Mega-Fusion Bit-Exact (`fusion.cu`, `fattn-gqa-vec.cuh`)**:
    - Elimina **~400 lanci di micro-kernel FP32/step** preservando esattamente l'aritmetica IEEE-754 (`__fadd_rn`, `__fmul_rn`, `ggml_cuda_op_silu_single`, `log1pf(expf(x))`):
-     - `80Ã—` mHC `SCALE â†’ VIEW â†’ SILU` (dual output)
-     - `40Ã—` MoE shared expert `SIGMOID â†’ MUL â†’ ADD` (in-place safe su `moe_out`/`shexp`)
-     - `30Ã—` GDN strided `ADD â†’ SOFTPLUS â†’ MUL` (supporto `VIEW` non contiguo su `alpha`)
-     - `40Ã—` strided `SIGMOID(VIEW) â†’ MUL` (30Ã— GDN + 10Ã— QSA)
-     - `1Ã—` PLE gate 7-op (`SCALE â†’ SGN â†’ ABS â†’ CLAMP â†’ SQRT â†’ MUL â†’ SIGMOID`)
-     - `39Ã—` residual 3-way `ADD(ADD(a, b), c)` vettorizzato `float4`.
+     - `80×` mHC `SCALE → VIEW → SILU` (dual output)
+     - `40×` MoE shared expert `SIGMOID → MUL → ADD` (in-place safe su `moe_out`/`shexp`)
+     - `30×` GDN strided `ADD → SOFTPLUS → MUL` (supporto `VIEW` non contiguo su `alpha`)
+     - `40×` strided `SIGMOID(VIEW) → MUL` (30× GDN + 10× QSA)
+     - `1×` PLE gate 7-op (`SCALE → SGN → ABS → CLAMP → SQRT → MUL → SIGMOID`)
+     - `39×` residual 3-way `ADD(ADD(a, b), c)` vettorizzato `float4`.
 
-> **Nota architetturale (`D0` archiviata)**: una patch sperimentale `D0` (KV-only catch-up) Ã¨ stata testata e definitivamente scartata perchÃ© l'overhead di sincronizzazione/PCIe rallentava l'esecuzione rispetto al guadagno teorico.
+> **Nota architetturale (`D0` archiviata)**: una patch sperimentale `D0` (KV-only catch-up) è stata testata e definitivamente scartata perché l'overhead di sincronizzazione/PCIe rallentava l'esecuzione rispetto al guadagno teorico.
 
 ---
 
-## ApplicabilitÃ  ad Altri Modelli (MoE & Densi su MI50 `gfx906`)
+## Applicabilità ad Altri Modelli (MoE & Densi su MI50 `gfx906`)
 
 - **Valide per TUTTI i modelli (Densi & MoE su MI50 `gfx906`)**:
   - `MMVQ` wave64 `small_k` + `halve_iters` (`B5v2` + `D3`, sia `ncols=1` sia `ncols=2..4` per speculative decoding)
   - HIP Graph lock / persist / multi-batch / fast graph update
-  - `fattn-gqa-vec` (`Q4_0` dense) + `fattn-vec` sparse & fusioni generiche (`ADD3`, strided `SIGMOID â†’ MUL`, `RMS_NORM â†’ MUL â†’ SIGMOID â†’ MUL`)
+  - `fattn-gqa-vec` (`Q4_0` dense) + `fattn-vec` sparse & fusioni generiche (`ADD3`, strided `SIGMOID → MUL`, `RMS_NORM → MUL → SIGMOID → MUL`)
 - **Valide per altri MoE con Shared Expert / Gated DeltaNet (es. Qwen3-Next / Qwen3.5 / DeepSeek-like)**:
-  - Fusione `MoE shared expert SIGMOID â†’ MUL â†’ ADD` (`40Ã—`)
-  - Fusioni Gated DeltaNet (`ADD â†’ SOFTPLUS â†’ MUL` strided, `gated_rms_norm`)
+  - Fusione `MoE shared expert SIGMOID → MUL → ADD` (`40×`)
+  - Fusioni Gated DeltaNet (`ADD → SOFTPLUS → MUL` strided, `gated_rms_norm`)
 - **Specifiche per Qwen4 / architetture con QSA + Lightning Indexer + mHC**:
-  - `D1` (Radix Top-K 60 CU su pool `>= 4096`), `C1_v2` (Q8 Indirect Lightning Indexer), `C2C3` (Direct Top-K Compact + GQA-4 Sparse `Q8_0` FA `D=256`), `E2/E3` mHC `SCALE â†’ VIEW â†’ SILU` e PLE 7-op.
+  - `D1` (Radix Top-K 60 CU su pool `>= 4096`), `C1_v2` (Q8 Indirect Lightning Indexer), `C2C3` (Direct Top-K Compact + GQA-4 Sparse `Q8_0` FA `D=256`), `E2/E3` mHC `SCALE → VIEW → SILU` e PLE 7-op.
   - Tutte le ottimizzazioni sono protette da predicati strutturali rigorosi (e variabili `GGML_MI50_OPT_*`): sugli altri modelli non interferiscono mai e attivano solo i percorsi compatibili.
 
 ---
