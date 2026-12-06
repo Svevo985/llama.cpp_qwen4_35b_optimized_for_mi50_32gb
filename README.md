@@ -43,6 +43,23 @@ Test eseguito via `/v1/chat/completions` caricando **27 file sorgenti C++/HIP re
 - **Prompt Processing su 193.946 token reali**: `735.69 t/s` (`263.6 s`)
 - **Telemetria MI50 sotto carico continuo**: VRAM `31.20 / 34.34 GB`, temperature `66°C` edge / `72°C` junction / `66°C` HBM2 — **zero throttling termico**.
 
+### Come è Cambiato il Prefill (Prompt Processing)?
+Il prefill è aumentato leggermente ma in modo reale:
+- **A 125k (`--ctx-size 131072`)**: da **`760.79 t/s`** (`B0` baseline) a **`771.14 t/s`** (`+10.35 t/s`, `+1.4%`).
+- **A 200k (`--ctx-size 204800`, 199.033 token)**: da **`~740.5 t/s`** (`C0/C3` baseline) a **`746.80 t/s`** (`E3`, `+6.2 t/s`, ~2.5s risparmiati su un prefill da zero a 200k).
+- **Perché il guadagno è concentrato sul Decode e non sul Prefill**: durante il prefill massivo (`-b 2048 -ub 2048`) il collo di bottiglia della MI50 è quasi interamente **compute-bound** sulle grandi `MUL_MAT` (`rocBLAS` GEMM), che saturano già le ALU della `gfx906`. Le ottimizzazioni `D1`, `C1_v2`, `C2C3`, `D3` ed `E1–E3` abbattono invece il traffico HBM2 sparso e i lanci kernel per token di decode (`-6.17 ms/ciclo`, `+19%` puro in decode).
+
+### Dettaglio dei Prompt Usati nella Prova del 9 (194k Reali)
+Per evitare benchmark sintetici su testo ripetitivo, il corpus di sistema è stato costruito concatenando **27 file sorgenti C++/HIP reali** del repository (`fattn-gqa-vec.cuh`, `qwen4exp.cpp`, `fusion.cu`, `top-k.cu`, ecc.) per **`193.756` token unici**, con **3 aghi tecnici** inseriti a ~10% (~20k), ~50% (~100k) e ~90% (~180k) del contesto:
+- **Ago 1 (~20k, `INTERNAL_SPEC_ALPHA`)**: definizione di `const int CONFIG_SHARD_FACTOR = 17;`.
+- **Ago 2 (~100k, `INTERNAL_SPEC_BACKOFF`)**: funzione C++ `compute_retry_backoff(int attempt)` contenente 3 bug intenzionali (shift su `int` firmato per `attempt >= 31`, `attempt < 0` con shift negativo UB, cap errato `60000 ms` invece di `30000 ms`).
+- **Ago 3 (~180k, `INTERNAL_SPEC_BETA`)**: formula vincolante `timeout_ms = CONFIG_SHARD_FACTOR * 1250 + 500` (che obbliga il modello a collegare dati distanti ~160k token).
+
+Su questo contesto da 194k sono stati eseguiti **3 prompt utente reali** via `/v1/chat/completions`:
+1. **T1 (Multi-Needle + C++20, `T=0.2`)**: estrarre `CONFIG_SHARD_FACTOR`, calcolare passo-passo `timeout_ms` (`21750`), elencare tutti e 3 i bug e riscrivere `compute_retry_backoff` in **C++20 compilabile con `g++ -std=c++20`** con `main()` e 4 `assert` -> *compilato ed eseguito realmente: `CPP_TESTS_PASSED`*.
+2. **T2 (Algoritmo Python O(1), `T=0.2`)**: implementare da zero `ThreadSafeTTLLRUCache` in Python 3 (lista doppiamente concatenata manuale, **senza** `OrderedDict`, `threading.RLock`, `clock` iniettabile, TTL O(1)) con 5 `assert` (eviction LRU, refresh su `get`, TTL con fake clock, `capacity=1`, stress test concorrente a 4 thread) -> *eseguito realmente con `python3`: `ALL_TESTS_PASSED`*.
+3. **T3 (Analisi Architetturale MI50 `gfx906`, `T=0.6, top_p=0.95`)**: spiegare dal vivo il codice reale di `fattn-gqa-vec.cuh` presente nel contesto (`k_direct_compact_512blocks_mi50`, barriere `j >= 64` vs `__builtin_amdgcn_wave_barrier()`, scelta di `SPLIT_K=15` e `G_SUB=4` sulle 60 CU della MI50, trucco `LOG2E` su `q_d[g]`) e proporre 2 ulteriori ottimizzazioni concrete.
+
 ---
 
 ## Cosa Abbiamo Fatto per Arrivarci (Architettura delle Ottimizzazioni)
